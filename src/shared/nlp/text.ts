@@ -113,6 +113,8 @@ export function truncate(s: string, n: number): string {
  * capitalised name: "Bloods" in "the Bloods" or "West Coast Bloods" (known words) counts, but not
  * in "Blue Bloods" (a TV series). `known` holds lower-case words of the script's own entities.
  */
+const GEO_SUFFIX = /^(beach|island|islands|heights|valley|county|hills|springs|lake|falls|village|township|bay|ridge|creek|plains|junction|borough|parish)$/i;
+
 export function mentionsAsEntity(text: string, phrase: string, known: Set<string>): boolean {
   const p = phrase.trim().toLowerCase();
   if (!p || !containsPhrase(text, phrase)) return false;
@@ -124,6 +126,12 @@ export function mentionsAsEntity(text: string, phrase: string, known: Set<string
     const after = text[idx + p.length] ?? '';
     if (!/[\p{L}\p{N}]/u.test(before) && !/[\p{L}\p{N}]/u.test(after)) {
       sawBoundedOccurrence = true;
+      // A following geographic word makes it another place: "Manhattan Beach" is not Manhattan.
+      const next = /^\s+([\p{L}]+)/u.exec(text.slice(idx + p.length, idx + p.length + 30));
+      if (next && GEO_SUFFIX.test(next[1]) && !known.has(next[1].toLowerCase())) {
+        idx = lower.indexOf(p, idx + 1);
+        continue;
+      }
       const prev = /([\p{L}][\p{L}'’-]*)\s+$/u.exec(text.slice(Math.max(0, idx - 40), idx));
       if (!prev || !/^\p{Lu}/u.test(prev[1])) return true;
       const w = prev[1].toLowerCase();

@@ -352,7 +352,7 @@ async function useGraphic(project: Project, seg: SegmentState, base: string, gra
     candidateId: cand.id,
   };
   seg.status = 'done';
-  seg.historicalConfidence = graphic.kind === 'title_card' ? undefined : 'high';
+  seg.historicalConfidence = undefined; // generated from narration/verified data, not a historical photo
   project.firstDownloadId ??= saved.id;
 }
 

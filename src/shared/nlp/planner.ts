@@ -101,7 +101,10 @@ function numberFacts(text: string): string[] {
   for (const m of text.matchAll(/\b(\d[\d,.]*\s*(?:%|percent|million|billion|thousand)?(?:-\w+)?)\s+([a-z][a-z-]+(?:\s[a-z-]+)?)/gi)) {
     const num = m[1].trim();
     if (/^(1[0-9]{3}|20[0-9]{2})$/.test(num)) continue; // years are handled separately
-    out.push(`${num} ${m[2]}`.trim());
+    const words = m[2].split(/\s+/);
+    while (words.length && STOPWORDS.has(words[words.length - 1].toLowerCase())) words.pop();
+    if (!words.length) continue;
+    out.push(`${num} ${words.join(' ')}`.trim());
   }
   return out;
 }

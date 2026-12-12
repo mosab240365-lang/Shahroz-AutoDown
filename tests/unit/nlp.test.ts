@@ -51,6 +51,8 @@ describe('offline planning of the acceptance script (no network)', () => {
     expect(plans[2].concepts[0].subject).toContain('Omar Portee');
     // 0:15 compares New York Bloods with the West Coast → comparison map
     expect(plans[3].concepts[0].type).toBe('comparison_map');
+    // Figures are quoted cleanly (no dangling "and")
+    for (const p of plans) for (const c of p.concepts) if (c.type === 'stat_card') expect(c.subject).not.toMatch(/\s(and|the|of)$/);
     // No meaningless fragment is used as a query
     for (const p of plans) for (const q of p.concepts[0].queries.exact) expect(q.split(' ').length).toBeLessThanOrEqual(8);
   });
@@ -114,6 +116,8 @@ describe('entity mentions', () => {
     expect(mentionsAsEntity('Graffiti by the Bloods in Brooklyn', 'Bloods', known)).toBe(true);
     expect(mentionsAsEntity('Bloods (3667541876)', 'Bloods', known)).toBe(true);
     expect(mentionsAsEntity('bloodstain', 'Blood', known)).toBe(false);
+    expect(mentionsAsEntity('Manhattan Beach Police Honda ST1300', 'Manhattan', known)).toBe(false);
+    expect(mentionsAsEntity('Police Motorcycle motion blur in Manhattan NYC', 'Manhattan', known)).toBe(true);
     expect(truncate('a gang guide produced with the National Gang Intelligence Center', 30)).toBe('a gang guide produced with…');
   });
 });
