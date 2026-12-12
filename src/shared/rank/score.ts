@@ -1,5 +1,5 @@
 import type { Candidate, Entity, GlobalContext, ScoreWeights, Settings, VisualConcept } from '../types';
-import { containsPhrase, contentTerms, normalizeKey, stem as stemTerm, uniq } from '../nlp/text';
+import { containsPhrase, contentTerms, mentionsAsEntity, normalizeKey, stem as stemTerm, uniq } from '../nlp/text';
 import { nicheProfile } from '../nlp/niche';
 import { isEligible } from '../providers/rights';
 
@@ -39,6 +39,21 @@ function geoKm(a: { lat: number; lon: number }, b: { lat: number; lon: number })
   return 2 * R * Math.asin(Math.sqrt(x));
 }
 
+export const MIN_LONG_SIDE = 800;
+
+const KNOWN_CACHE = new WeakMap<GlobalContext, Set<string>>();
+/** Lower-case words of the script's own entities and topic (used to tell "West Coast Bloods" from "Blue Bloods"). */
+function knownWords(ctx: GlobalContext): Set<string> {
+  let k = KNOWN_CACHE.get(ctx);
+  if (!k) {
+    k = new Set();
+    for (const e of ctx.entities) for (const n of [e.name, ...e.aliases]) for (const w of n.toLowerCase().split(/[^\p{L}\p{N}'’-]+/u)) if (w) k.add(w);
+    for (const w of ctx.mainTopic.toLowerCase().split(/\s+/)) if (w) k.add(w);
+    KNOWN_CACHE.set(ctx, k);
+  }
+  return k;
+}
+
 export function candidateText(c: Candidate): string {
   return `${c.title} ${c.description} ${c.tags.join(' ')}`;
 }
@@ -69,8 +84,13 @@ export function scoreCandidate(c: Candidate, concept: VisualConcept, sc: ScoreCo
     const pe = sc.context.entities.find((e) => normalizeKey(e.name) === normalizeKey(concept.place!));
     return !!pe?.coords && geoKm(c.coords, pe.coords) < 60;
   })();
-  if (concept.requiredAny?.length && c.pass !== 'direct' && !nearPlace && !concept.requiredAny.some((t) => containsPhrase(text, t))) {
-    return reject(`Metadata does not mention ${concept.requiredAny[0]}`);
+  if (concept.requiredAny?.length && c.pass !== 'direct' && !nearPlace) {
+    const known = knownWords(sc.context);
+    if (!concept.requiredAny.some((t) => mentionsAsEntity(text, t, known))) return reject(`Metadata does not mention ${concept.requiredAny[0]}`);
+  }
+  // Tiny images (logos, icons, thumbnails) are never usable as a full-screen visual.
+  if (c.kind === 'image' && c.width && c.height && Math.max(c.width, c.height) < MIN_LONG_SIDE && c.pass !== 'direct') {
+    return reject(`Resolution too low (${c.width}×${c.height})`);
   }
   const niche = nicheProfile(sc.context.niche);
   if (niche.avoidPeoplePhotosForContext && concept.type !== 'portrait' && PRIVATE_PERSON_CRIME.test(text)) {

@@ -88,9 +88,17 @@ export async function researchSegment(plan: SegmentPlan, segmentDuration: number
   const review: Candidate[] = [];
   const concepts = plan.concepts.slice(0, Math.max(depth.conceptsToTry, 1));
   const seenQueries = new Set<string>();
+  // Per-timestamp time budget: a slow or throttled source must not stall a long project.
+  const budgetMs = SEGMENT_BUDGET_MS[settings.searchDepth];
+  const started = Date.now();
+  const remaining = () => budgetMs - (Date.now() - started);
 
   for (const concept of concepts) {
     if (deps.signal?.aborted) break;
+    if (remaining() <= 0 && !concept.graphic) {
+      deps.log?.('warn', `Search time budget used up; skipping “${concept.subject}”`);
+      continue;
+    }
     deps.onSubject?.(concept.subject);
 
     // Tailored graphics (comparison maps, timelines, charts, comparison cards) are generated from verified data.
@@ -140,7 +148,7 @@ export async function researchSegment(plan: SegmentPlan, segmentDuration: number
     }
 
     for (const pass of passes) {
-      if (deps.signal?.aborted) break;
+      if (deps.signal?.aborted || remaining() <= 0) break;
       const queries = queriesFor(concept, pass, depth.maxQueriesPerPass).filter((q) => !seenQueries.has(`${pass}:${q}`));
       if (!queries.length) continue;
       passesRun.push(pass);
@@ -167,7 +175,10 @@ export async function researchSegment(plan: SegmentPlan, segmentDuration: number
           }
         }
       }
-      await Promise.all(tasks);
+      // Wait for this pass's searches, but never beyond the timestamp's remaining budget.
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      await Promise.race([Promise.all(tasks), new Promise<void>((r) => (timer = setTimeout(r, Math.max(15_000, remaining()))))]);
+      clearTimeout(timer);
 
       // Verify detailed rights for the strongest unverified candidates (e.g. Library of Congress items).
       const top = [...pool.values()].filter((c) => !c.rejectReason).sort((a, b) => (b.score ?? 0) - (a.score ?? 0)).slice(0, 4);
@@ -232,6 +243,8 @@ export async function researchSegment(plan: SegmentPlan, segmentDuration: number
     missingReason: review.length ? 'Relevant media found only with unclear or restrictive rights — see review links' : 'No sufficiently relevant, eligible media found in the enabled sources',
   };
 }
+
+const SEGMENT_BUDGET_MS: Record<Settings['searchDepth'], number> = { fast: 45_000, balanced: 120_000, deep: 240_000, maximum: 480_000 };
 
 function rank(pool: Map<string, Candidate>) {
   const all = [...pool.values()].filter((c) => !c.rejectReason).sort((a, b) => (b.score ?? 0) - (a.score ?? 0));

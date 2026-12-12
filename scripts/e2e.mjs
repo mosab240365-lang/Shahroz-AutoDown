@@ -38,7 +38,6 @@ const context = await chromium.launchPersistentContext(profile, {
   headless: true,
   args: [`--disable-extensions-except=${dist}`, `--load-extension=${dist}`],
   ...(proxy ? { proxy: { server: proxy } } : {}),
-  acceptDownloads: true,
   viewport: { width: 1360, height: 900 },
   deviceScaleFactor: 2,
 });
@@ -49,6 +48,10 @@ const extId = new URL(sw.url()).host;
 console.log(`extension loaded: ${extId}`);
 
 const page = await context.newPage();
+// Playwright normally diverts downloads into its own temp folder with random names. Give Chrome its
+// default behaviour back so files land in the profile's Downloads folder exactly as a user's would.
+const cdp = await context.newCDPSession(page);
+await cdp.send('Browser.setDownloadBehavior', { behavior: 'default' });
 page.on('pageerror', (e) => console.error('[dashboard error]', e.message));
 await page.goto(`chrome-extension://${extId}/dashboard.html`);
 await page.evaluate(async (d) => {

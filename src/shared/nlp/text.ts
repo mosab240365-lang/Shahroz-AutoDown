@@ -101,7 +101,38 @@ export function titleCase(s: string): string {
 }
 
 export function truncate(s: string, n: number): string {
-  return s.length <= n ? s : s.slice(0, n - 1).trimEnd() + '…';
+  if (s.length <= n) return s;
+  const cut = s.slice(0, n - 1);
+  const sp = cut.lastIndexOf(' ');
+  // Prefer a word boundary so captions never end mid-word.
+  return (sp > n * 0.6 ? cut.slice(0, sp) : cut).replace(/[\s,;:.\-–—]+$/u, '') + '…';
+}
+
+/**
+ * True when `phrase` appears as a mention of the intended entity, not as part of a different
+ * capitalised name: "Bloods" in "the Bloods" or "West Coast Bloods" (known words) counts, but not
+ * in "Blue Bloods" (a TV series). `known` holds lower-case words of the script's own entities.
+ */
+export function mentionsAsEntity(text: string, phrase: string, known: Set<string>): boolean {
+  const p = phrase.trim().toLowerCase();
+  if (!p || !containsPhrase(text, phrase)) return false;
+  const lower = text.toLowerCase();
+  let idx = lower.indexOf(p);
+  let sawBoundedOccurrence = false;
+  while (idx >= 0) {
+    const before = idx === 0 ? '' : text[idx - 1];
+    const after = text[idx + p.length] ?? '';
+    if (!/[\p{L}\p{N}]/u.test(before) && !/[\p{L}\p{N}]/u.test(after)) {
+      sawBoundedOccurrence = true;
+      const prev = /([\p{L}][\p{L}'’-]*)\s+$/u.exec(text.slice(Math.max(0, idx - 40), idx));
+      if (!prev || !/^\p{Lu}/u.test(prev[1])) return true;
+      const w = prev[1].toLowerCase();
+      if (known.has(w) || STOPWORDS.has(w)) return true;
+    }
+    idx = lower.indexOf(p, idx + 1);
+  }
+  // Matched only after normalisation (punctuation, accents): accept.
+  return !sawBoundedOccurrence;
 }
 
 /** Weighted overlap of query terms found in a document (0-1). */

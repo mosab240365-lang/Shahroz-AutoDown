@@ -103,3 +103,17 @@ describe('ethics filter in ranking', () => {
     expect(scored.rejectReason).toMatch(/private individuals/);
   });
 });
+
+describe('entity mentions', () => {
+  it('tells the gang from a TV series with the same word', async () => {
+    const { mentionsAsEntity, truncate } = await import('../../src/shared/nlp/text');
+    const known = new Set(['west', 'coast', 'new', 'york', 'united', 'blood', 'nation', 'bloods']);
+    expect(mentionsAsEntity('Blue Bloods logo', 'Bloods', known)).toBe(false);
+    expect(mentionsAsEntity('Blue Bloods (TV series)', 'Bloods', known)).toBe(false);
+    expect(mentionsAsEntity('West Coast Bloods graffiti', 'Bloods', known)).toBe(true);
+    expect(mentionsAsEntity('Graffiti by the Bloods in Brooklyn', 'Bloods', known)).toBe(true);
+    expect(mentionsAsEntity('Bloods (3667541876)', 'Bloods', known)).toBe(true);
+    expect(mentionsAsEntity('bloodstain', 'Blood', known)).toBe(false);
+    expect(truncate('a gang guide produced with the National Gang Intelligence Center', 30)).toBe('a gang guide produced with…');
+  });
+});

@@ -1,5 +1,5 @@
 import { downloadZip } from 'client-zip';
-import type { Candidate, DownloadRecord, Project, SecretsPayload, SegmentState, Settings } from '../shared/types';
+import type { Candidate, DownloadRecord, GraphicSpec, Project, SecretsPayload, SegmentState, Settings } from '../shared/types';
 import { db, IdbCache } from '../shared/db/idb';
 import { setHttpCache, httpFetch } from '../shared/http';
 import { buildGlobalContext } from '../shared/nlp/context';
@@ -19,6 +19,7 @@ import { allReports } from '../shared/reports/reports';
 import { aiSceneToConcept, planWithAi } from '../shared/ai/llm';
 import { makeRights } from '../shared/providers/rights';
 import { computeStats } from '../shared/stats';
+import { MIN_LONG_SIDE } from '../shared/rank/score';
 
 setHttpCache(new IdbCache());
 
@@ -116,8 +117,8 @@ interface Fingerprints {
   dhashes: string[];
 }
 
-async function fetchLimited(url: string, maxBytes: number, signal: AbortSignal): Promise<Blob> {
-  const res = await httpFetch(url, { signal, timeoutMs: 120_000 });
+async function fetchLimited(url: string, maxBytes: number, signal: AbortSignal, timeoutMs = 120_000): Promise<Blob> {
+  const res = await httpFetch(url, { signal, timeoutMs, retries: 1 });
   if (!res.ok) throw new Error(`HTTP ${res.status} fetching media`);
   const len = Number(res.headers.get('content-length'));
   if (len && len > maxBytes) throw new Error('File exceeds size limit');
@@ -144,8 +145,9 @@ async function downloadCandidate(
   const dlName = (ext: string) => `${base}.${ext}`;
 
   if (c.kind === 'image') {
-    const raw = await fetchLimited(resolved.url, 60e6, signal);
+    const raw = await fetchLimited(resolved.url, 60e6, signal, 90_000);
     const img = await ensureEditorFriendlyImage(raw);
+    if (img.width && img.height && Math.max(img.width, img.height) < MIN_LONG_SIDE && c.pass !== 'direct') throw new Error(`Resolution too low (${img.width}×${img.height})`);
     const bytes = new Uint8Array(await img.blob.arrayBuffer());
     const sha = await sha256Hex(bytes);
     if (fp.sha.has(sha)) throw new DuplicateError('Identical file already used (SHA-256)');
@@ -323,6 +325,37 @@ function researchStateFrom(segs: SegmentState[], project: Project): { rs: Resear
   return { rs, fp };
 }
 
+async function useGraphic(project: Project, seg: SegmentState, base: string, graphic: GraphicSpec) {
+  seg.concept = { ...seg.concept!, graphic };
+  const { blob, sources } = await renderGraphicBlob(project, seg);
+  const cand = graphicCandidate(project, seg, sources);
+  seg.selected = cand;
+  seg.selectedId = cand.id;
+  seg.missingReason = undefined;
+  await db.putBlob(`${project.id}/${seg.index}`, blob, { name: `${base}.png` });
+  if (project.settings.downloadMode !== 'automatic') {
+    seg.status = 'awaiting_download';
+    return;
+  }
+  const folder = `${ROOT_FOLDER}/${project.folderName}`;
+  const saved = await saveBlob(blob, `${folder}/${base}.png`);
+  seg.download = {
+    downloadId: saved.id,
+    filename: `${folder}/${base}.png`,
+    savedName: `${base}.png`,
+    mime: 'image/png',
+    ext: 'png',
+    bytes: blob.size,
+    sha256: await sha256Hex(await blob.arrayBuffer()),
+    sourceUrl: `generated:${seg.index}`,
+    downloadedAt: new Date().toISOString(),
+    candidateId: cand.id,
+  };
+  seg.status = 'done';
+  seg.historicalConfidence = graphic.kind === 'title_card' ? undefined : 'high';
+  project.firstDownloadId ??= saved.id;
+}
+
 async function processSegment(project: Project, segs: SegmentState[], seg: SegmentState, rs: ResearchState, fp: Fingerprints, run: Run) {
   const s = project.settings;
   const signal = run.abort.signal;
@@ -360,33 +393,7 @@ async function processSegment(project: Project, segs: SegmentState[], seg: Segme
   const base = filenameFor(seg, s.filenameMode, segs);
 
   if (result.graphic && seg.concept) {
-    seg.concept = { ...seg.concept, graphic: result.graphic };
-    const { blob, sources } = await renderGraphicBlob(project, seg);
-    const cand = graphicCandidate(project, seg, sources);
-    seg.selected = cand;
-    seg.selectedId = cand.id;
-    await db.putBlob(`${project.id}/${seg.index}`, blob, { name: `${base}.png` });
-    if (s.downloadMode !== 'automatic') {
-      seg.status = 'awaiting_download';
-    } else {
-      const folder = `${ROOT_FOLDER}/${project.folderName}`;
-      const saved = await saveBlob(blob, `${folder}/${base}.png`);
-      seg.download = {
-        downloadId: saved.id,
-        filename: `${folder}/${base}.png`,
-        savedName: `${base}.png`,
-        mime: 'image/png',
-        ext: 'png',
-        bytes: blob.size,
-        sha256: await sha256Hex(await blob.arrayBuffer()),
-        sourceUrl: `generated:${seg.index}`,
-        downloadedAt: new Date().toISOString(),
-        candidateId: cand.id,
-      };
-      seg.status = 'done';
-      project.firstDownloadId ??= saved.id;
-    }
-    seg.historicalConfidence = 'high';
+    await useGraphic(project, seg, base, result.graphic);
     return;
   }
 
@@ -399,7 +406,7 @@ async function processSegment(project: Project, segs: SegmentState[], seg: Segme
   // Try candidates in rank order until one downloads cleanly and is not a duplicate.
   let attempts = 0;
   for (const c of result.ranked) {
-    if (signal.aborted || attempts >= 5) break;
+    if (signal.aborted || attempts >= 5 || (attempts >= 2 && Date.now() - (seg.startedAt ?? Date.now()) > 240_000)) break;
     attempts++;
     if (s.downloadMode !== 'automatic') {
       const th = c.thumbnailUrl ? await thumbDhash(c.thumbnailUrl, signal) : undefined;
@@ -430,6 +437,13 @@ async function processSegment(project: Project, segs: SegmentState[], seg: Segme
     }
   }
   if (!seg.download) {
+    // Every candidate failed verification or was a duplicate: fall back to a text card made only from the narration.
+    if (s.generateGraphics && s.visualPreference !== 'videos_only' && seg.concept && seg.plan) {
+      const quote = seg.plan.contextText.replace(/\s+/g, ' ').trim();
+      await useGraphic(project, seg, base, { kind: 'title_card', heading: project.context!.mainTopic, subject: seg.concept.subject, quote: quote.length > 190 ? `${quote.slice(0, 189)}…` : quote });
+      seg.concept = { ...seg.concept, type: 'title_card', rationale: 'Licensed candidates were duplicates or failed verification; generated a text card from the narration.' };
+      return;
+    }
     seg.status = 'missing';
     seg.missingReason = 'Candidates found but none could be downloaded and verified';
     return;
