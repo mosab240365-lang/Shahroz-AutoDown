@@ -1,0 +1,43 @@
+{
+  "name": "shahroz-visual-hunter",
+  "version": "1.0.0",
+  "private": true,
+  "description": "Timestamp-based visual research and automatic media downloading extension for faceless YouTube creators.",
+  "type": "module",
+  "scripts": {
+    "build": "tsc --noEmit && vite build && node scripts/postbuild.mjs",
+    "typecheck": "tsc --noEmit",
+    "test": "vitest run tests/unit",
+    "test:integration": "vitest run tests/integration --testTimeout=180000",
+    "test:e2e": "node scripts/e2e.mjs",
+    "package": "node scripts/package.mjs",
+    "icons": "node scripts/make-icons.mjs"
+  },
+  "license": "MIT",
+  "dependencies": {
+    "@anthropic-ai/sdk": "^1.20.0",
+    "client-zip": "^2.6.0",
+    "compromise": "^14.21.0",
+    "d3-geo": "^3.1.2",
+    "fflate": "^0.8.4",
+    "react": "^18.3.1",
+    "react-dom": "^18.3.1",
+    "topojson-client": "^3.1.0",
+    "us-atlas": "^3.0.1",
+    "world-atlas": "^2.0.2"
+  },
+  "devDependencies": {
+    "@types/chrome": "^0.3.10",
+    "@types/d3-geo": "^3.1.1",
+    "@types/geojson": "^7946.0.16",
+    "@types/node": "^22.20.8",
+    "@types/react": "^18.3.32",
+    "@types/react-dom": "^18.3.7",
+    "@types/topojson-client": "^3.1.5",
+    "@vitejs/plugin-react": "^4.7.0",
+    "fake-indexeddb": "^6.2.9",
+    "typescript": "^7.0.2",
+    "vite": "^5.4.21",
+    "vitest": "^2.1.9"
+  }
+}

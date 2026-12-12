@@ -1,0 +1,7 @@
+node_modules/
+dist/
+release/
+*.zip
+.e2e/
+test-results/
+.DS_Store

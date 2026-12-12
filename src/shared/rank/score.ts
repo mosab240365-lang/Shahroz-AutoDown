@@ -1,0 +1,197 @@
+import type { Candidate, Entity, GlobalContext, ScoreWeights, Settings, VisualConcept } from '../types';
+import { containsPhrase, contentTerms, normalizeKey, stem as stemTerm, uniq } from '../nlp/text';
+import { nicheProfile } from '../nlp/niche';
+import { isEligible } from '../providers/rights';
+
+export const DEFAULT_WEIGHTS: ScoreWeights = {
+  semantic: 0.3,
+  entity: 0.2,
+  historical: 0.15,
+  location: 0.1,
+  quality: 0.1,
+  credibility: 0.1,
+  diversity: 0.05,
+};
+
+// Metadata suggesting an identifiable private person shown in a criminal/gang context. Such photos are
+// never auto-selected for crime topics: appearance or a hand sign is not evidence of gang involvement.
+const PRIVATE_PERSON_CRIME =
+  /\b(mug ?shots?|booking photo|suspects?|gang members?|gangsters?|gang ?bangers?|arrested (?:man|woman|teen|youth)|thugs?|criminals? posing|inmates? posing|gang signs?|flash(?:ing|in'?|'?n)? (?:gang |their )?signs?|throw(?:ing|in'?)? up (?:gang )?signs?|hand ?signs?|hand gestures?|finger gestures?|posing|selfies?|my (?:friends?|homies?|bro(?:ther)?|cousin|boys?)|me and)\b/i;
+
+export interface ScoreContext {
+  context: GlobalContext;
+  settings: Settings;
+  segmentDuration: number | null;
+  recent: Candidate[]; // previous selections, newest last
+  usedIds: Set<string>;
+  entities: Map<string, Entity>;
+}
+
+function targetMinSide(q: Settings['imageQuality']): number {
+  return q === '4k' ? 2160 : q === 'fullhd' || q === 'best' ? 1080 : 720;
+}
+
+function geoKm(a: { lat: number; lon: number }, b: { lat: number; lon: number }) {
+  const R = 6371;
+  const dLat = ((b.lat - a.lat) * Math.PI) / 180;
+  const dLon = ((b.lon - a.lon) * Math.PI) / 180;
+  const x = Math.sin(dLat / 2) ** 2 + Math.cos((a.lat * Math.PI) / 180) * Math.cos((b.lat * Math.PI) / 180) * Math.sin(dLon / 2) ** 2;
+  return 2 * R * Math.asin(Math.sqrt(x));
+}
+
+export function candidateText(c: Candidate): string {
+  return `${c.title} ${c.description} ${c.tags.join(' ')}`;
+}
+
+export function scoreCandidate(c: Candidate, concept: VisualConcept, sc: ScoreContext): Candidate {
+  const s = sc.settings;
+  const text = candidateText(c);
+  const out: Candidate = { ...c };
+  const reject = (reason: string) => {
+    out.score = 0;
+    out.rejectReason = reason;
+    out.eligible = false;
+    return out;
+  };
+
+  if (sc.usedIds.has(c.id)) return reject('Already used for another timestamp');
+  if (s.visualPreference === 'images_only' && c.kind === 'video') return reject('Images only');
+  if (s.visualPreference === 'videos_only' && c.kind === 'image') return reject('Videos only');
+
+  // Required terms (e.g. a person's first and last name) must be present in the metadata.
+  if (c.pass !== 'direct') {
+    for (const t of concept.requiredTerms) {
+      if (!containsPhrase(text, t)) return reject(`Metadata does not mention “${t}”`);
+    }
+  }
+  const nearPlace = (() => {
+    if (!concept.place || !c.coords) return false;
+    const pe = sc.context.entities.find((e) => normalizeKey(e.name) === normalizeKey(concept.place!));
+    return !!pe?.coords && geoKm(c.coords, pe.coords) < 60;
+  })();
+  if (concept.requiredAny?.length && c.pass !== 'direct' && !nearPlace && !concept.requiredAny.some((t) => containsPhrase(text, t))) {
+    return reject(`Metadata does not mention ${concept.requiredAny[0]}`);
+  }
+  const niche = nicheProfile(sc.context.niche);
+  if (niche.avoidPeoplePhotosForContext && concept.type !== 'portrait' && PRIVATE_PERSON_CRIME.test(text)) {
+    return reject('May depict private individuals in a criminal context');
+  }
+
+  // --- semantic relevance
+  const subjectTerms = contentTerms(concept.subject);
+  const weighted = uniq([...subjectTerms, ...concept.terms]).map((t) => ({ term: t, weight: subjectTerms.includes(t) ? 2 : 1 }));
+  const docTerms = new Set(contentTerms(text));
+  let hit = 0;
+  let total = 0;
+  for (const q of weighted) {
+    total += q.weight;
+    if (docTerms.has(q.term)) hit += q.weight;
+  }
+  let semantic = total ? hit / total : 0;
+  const subjectHit = subjectTerms.length ? subjectTerms.filter((t) => docTerms.has(t)).length / subjectTerms.length : 0;
+  semantic = Math.min(1, semantic * 0.5 + subjectHit * 0.7);
+  if (c.pass === 'direct') semantic = Math.max(semantic, 0.9);
+
+  // --- exact entity match
+  let entity = 0.5;
+  const ents = concept.entities.map((k) => sc.entities.get(k)).filter(Boolean) as Entity[];
+  if (c.pass === 'direct') entity = 1;
+  else if (ents.length) {
+    const matched = ents.filter((e) => [e.name, ...e.aliases].some((n) => containsPhrase(text, n))).length;
+    entity = matched / ents.length;
+  } else if (containsPhrase(text, concept.subject)) entity = 1;
+
+  // --- historical accuracy
+  const targetYear = concept.year ?? (sc.context.period.from ?? undefined);
+  let historical = 0.6;
+  if (targetYear && c.year) {
+    const d = Math.abs(c.year - targetYear);
+    historical = d <= 2 ? 1 : d <= 10 ? 0.8 : d <= 25 ? 0.5 : 0.25;
+    if (concept.type === 'location' || concept.type === 'building') historical = Math.max(historical, 0.55); // places change slowly
+  } else if (targetYear && targetYear < 1960 && !c.year) historical = 0.45;
+  if (targetYear && targetYear < 1960 && (c.provider === 'pexels' || c.provider === 'pixabay')) historical = 0.15;
+
+  // --- location accuracy
+  let location = 0.6;
+  if (concept.place) {
+    const placeEnt = sc.context.entities.find((e) => normalizeKey(e.name) === normalizeKey(concept.place!));
+    const names = [concept.place, ...(placeEnt?.aliases ?? [])];
+    if (names.some((n) => containsPhrase(text, n))) location = 1;
+    else if (c.coords && placeEnt?.coords && geoKm(c.coords, placeEnt.coords) < 60) location = 1;
+    else location = 0.25;
+  }
+
+  // --- visual quality
+  let quality = 0.6;
+  const minSide = Math.min(c.width ?? 0, c.height ?? 0);
+  if (minSide) quality = Math.min(1, minSide / targetMinSide(s.imageQuality));
+  if (c.width && c.height) {
+    const ratio = c.width / c.height;
+    const want = s.aspectRatio === '16:9' || s.aspectRatio === 'automatic' ? 16 / 9 : s.aspectRatio === '9:16' ? 9 / 16 : 1;
+    const diff = Math.abs(Math.log(ratio / want));
+    const tol = s.aspectRatio === 'automatic' ? 0.5 : 0.8;
+    quality *= Math.max(0.5, 1 - diff * tol);
+  }
+  if (c.kind === 'video') {
+    if (sc.segmentDuration && c.durationSec) quality *= c.durationSec >= sc.segmentDuration ? 1 : Math.max(0.3, c.durationSec / sc.segmentDuration);
+    if (/webm|ogg/.test(c.mime ?? '')) quality *= s.allowWebm ? 0.85 : 0;
+    if (c.durationSec && c.durationSec > 3600) quality *= 0.7; // full films are heavy downloads
+  }
+
+  // --- source credibility
+  let credibility = c.credibility;
+  if (c.provider === 'pexels' || c.provider === 'pixabay') credibility *= 1 - niche.stockPenalty * 0.5;
+  if (s.visualPreference === 'archives_first' && ['loc', 'archive', 'nasa', 'wikimedia'].includes(c.provider)) credibility = Math.min(1, credibility + 0.15);
+
+  // --- diversity
+  let diversity = 1;
+  const last = sc.recent.slice(-3);
+  const titleKey = normalizeKey(c.title).slice(0, 40);
+  if (last.some((r) => r.creator && r.creator === c.creator && normalizeKey(r.title).slice(0, 40) === titleKey)) diversity = 0.2;
+  else if (last.some((r) => normalizeKey(r.title).slice(0, 25) === titleKey.slice(0, 25) && titleKey.length > 10)) diversity = 0.4;
+  else if (sc.recent.slice(-1).some((r) => r.provider === c.provider && r.kind === c.kind)) diversity = 0.85;
+
+  // --- scene-adaptive weights
+  const w = { ...s.weights };
+  if (concept.type === 'portrait') w.entity *= 1.8;
+  if (concept.type === 'location' || concept.type === 'building') w.location *= 1.6;
+  if (concept.type === 'document' || concept.type === 'archival_photo') w.historical *= 1.3;
+  if (concept.type === 'contextual') w.semantic *= 1.3;
+  const sum = Object.values(w).reduce((a, b) => a + b, 0) || 1;
+  const breakdown = { semantic, entity, historical, location, quality, credibility, diversity };
+  let score = 0;
+  for (const k of Object.keys(breakdown) as (keyof ScoreWeights)[]) score += (w[k] / sum) * breakdown[k];
+
+  if (s.visualPreference === 'prefer_images') score += c.kind === 'image' ? 0.04 : -0.04;
+  if (s.visualPreference === 'prefer_videos') score += c.kind === 'video' ? 0.04 : -0.04;
+  if (s.visualPreference === 'automatic' && c.kind === 'video' && ['location', 'contextual', 'photo'].includes(concept.type) && semantic > 0.5) score += 0.02;
+  if (semantic < 0.12 && c.pass !== 'direct') score *= 0.5; // essentially unrelated
+  // The visual noun itself (courthouse, indictment, police…) must be present, not just the place name.
+  if (concept.headTerms?.length && c.pass !== 'direct') {
+    const headHit = concept.headTerms.some((h) => containsPhrase(text, h) || docTerms.has(stemTerm(h)));
+    if (!headHit) score *= 0.55;
+  }
+
+  out.score = Number(Math.max(0, Math.min(1, score)).toFixed(4));
+  out.scoreBreakdown = Object.fromEntries(Object.entries(breakdown).map(([k, v]) => [k, Number(v.toFixed(3))]));
+  out.eligible = isEligible(c.rights, s.rightsPolicy);
+  return out;
+}
+
+/** Minimum score for automatic selection; deeper passes accept slightly broader matches. */
+export function acceptThreshold(pass: Candidate['pass']): number {
+  switch (pass) {
+    case 'direct':
+      return 0.4;
+    case 'exact':
+      return 0.5;
+    case 'expanded':
+      return 0.48;
+    case 'archival':
+      return 0.46;
+    case 'contextual':
+      return 0.44;
+    default:
+      return 0.45;
+  }
+}
