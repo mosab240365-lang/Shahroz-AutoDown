@@ -278,6 +278,8 @@ export interface Candidate {
   qualityNotes?: string[];
   /** Where the candidate came from beyond a plain search (e.g. "Wikipedia article: Brooklyn Bridge"). */
   origin?: string;
+  /** The source file is a vector drawing (SVG): icons, emblems, flags, diagrams. */
+  drawing?: boolean;
 }
 
 export type SearchPass = 'direct' | 'exact' | 'expanded' | 'archival' | 'contextual' | 'generated';

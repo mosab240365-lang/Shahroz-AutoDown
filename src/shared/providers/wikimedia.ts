@@ -85,6 +85,7 @@ function pageToCandidate(p: any, kind: 'image' | 'video', query: string, pass: C
     durationSec: Number.isFinite(len) && len > 0 ? len : undefined,
     fileSize: ii.size,
     coords: Number.isFinite(lat) && Number.isFinite(lon) && (lat || lon) ? { lat, lon } : undefined,
+    drawing: mime === 'image/svg+xml' || undefined,
     rights: commonsRights(ext, title, sourcePageUrl),
     credibility: 0.85,
     query,

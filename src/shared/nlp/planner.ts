@@ -67,6 +67,20 @@ export function entitySpans(stream: NarrationStream, entities: Entity[]): Span[]
   return kept;
 }
 
+function kmBetween(a: { lat: number; lon: number }, b: { lat: number; lon: number }) {
+  const R = 6371;
+  const dLat = ((b.lat - a.lat) * Math.PI) / 180;
+  const dLon = ((b.lon - a.lon) * Math.PI) / 180;
+  const x = Math.sin(dLat / 2) ** 2 + Math.cos((a.lat * Math.PI) / 180) * Math.cos((b.lat * Math.PI) / 180) * Math.sin(dLon / 2) ** 2;
+  return 2 * R * Math.asin(Math.sqrt(x));
+}
+
+/** The most specific names for an entity: "Supreme Court of the United States" rather than "Supreme Court". */
+function specificNames(e: Entity): string[] {
+  const longer = e.aliases.filter((a) => a.length > e.name.length + 3 && normalizeKey(a).includes(normalizeKey(e.name)));
+  return longer.length && e.wikidataId ? longer : [e.name, ...e.aliases];
+}
+
 function pointFor(e: Entity): GeoPoint | undefined {
   const g = lookupGazetteer(e.name) ?? e.aliases.map(lookupGazetteer).find(Boolean);
   if (g) return { name: e.name, lat: g.lat, lon: g.lon, source: 'Offline gazetteer (approximate centroid)', region: g.states?.length === 1 ? g.states[0] : undefined, highlight: g.states };
@@ -120,6 +134,8 @@ function eventNoun(ev: string): string {
   if (/shooting/.test(e)) return 'shooting';
   return e.replace(/s$/, '');
 }
+
+const NUMBER_WORDS = /^(?:(?:one|two|three|four|five|six|seven|eight|nine|ten|eleven|twelve|thirteen|fourteen|fifteen|sixteen|seventeen|eighteen|nineteen|twenty|thirty|forty|fifty|sixty|seventy|eighty|ninety|hundred|thousand|million|billion|several|few|many|dozens?)(?:[- ](?:one|two|three|four|five|six|seven|eight|nine))?)(?:\s+(?:hours?|days?|weeks?|months?|years?|minutes?|seconds?|times?|percent))?$/i;
 
 function numberFacts(text: string): string[] {
   const out: string[] = [];
@@ -296,13 +312,17 @@ export function planSegments(input: PlannerInput): SegmentPlan[] {
 
     // 2. Geographic comparison or movement → map
     const geo = allPlaces.map((e) => ({ e, pt: pointFor(e) })).filter((x) => x.pt) as { e: Entity; pt: GeoPoint }[];
-    const geoUnique = geo.filter((g, i) => geo.findIndex((h) => h.e.key === g.e.key) === i);
+    // Distinct places only: "Brooklyn Bridge" and "Brooklyn" are one location, not two to compare.
+    const geoUnique = geo
+      .filter((g, i) => geo.findIndex((h) => h.e.key === g.e.key) === i)
+      .filter((g, _i, arr) => !arr.some((h) => h !== g && h.e.key.length > g.e.key.length && h.e.key.includes(g.e.key)));
     const westCoastImplied = /\bwest coast\b/i.test(contextText) && !geoUnique.some((g) => /west coast/i.test(g.e.name));
     if (westCoastImplied) {
       const wc = lookupGazetteer('West Coast')!;
       geoUnique.push({ e: { key: 'west coast', name: 'West Coast', kind: 'place', mentions: 1, firstSegment: seg.index, segments: [], aliases: [] }, pt: { name: 'West Coast', lat: wc.lat, lon: wc.lon, source: 'Offline gazetteer (approximate centroid)', highlight: wc.states } });
     }
-    if (settings.generateGraphics && geoUnique.length >= 2 && (RX.compare.test(contextText) || RX.move.test(contextText))) {
+    const farApart = geoUnique.some((a, i) => geoUnique.slice(i + 1).some((b) => kmBetween(a.pt, b.pt) > 50));
+    if (settings.generateGraphics && geoUnique.length >= 2 && farApart && (RX.compare.test(contextText) || RX.move.test(contextText))) {
       const pts = geoUnique.slice(0, 4).map((g) => g.pt);
       const subject = `Map: ${pts.map((p) => p.name).join(' vs ')}`;
       const spec: GraphicSpec = { kind: 'comparison_map', places: pts, title: pts.map((p) => p.name).join(' · ') };
@@ -324,14 +344,14 @@ export function planSegments(input: PlannerInput): SegmentPlan[] {
         legalPlaceSeg = seg.index;
       }
       // A named court ("the Supreme Court") is its own building; a remembered city only stays valid briefly.
-      const namedCourt = [...explicit, ...contextual].find((e) => e.kind === 'organization' && /\bcourt$/i.test(e.name));
+      const namedCourt = [...explicit, ...contextual].find((e) => (e.kind === 'organization' || e.kind === 'place' || e.kind === 'unknown') && /\bcourt$/i.test(e.name));
       const recentLegalPlace = legalPlace && seg.index - legalPlaceSeg <= 3 ? legalPlace : undefined;
       const courtPlace = namedCourt ? undefined : placeInLegal ?? recentLegalPlace ?? mainPlace;
       if (namedCourt) {
         const subj = `${namedCourt.name} building`;
         const c = baseConcept('building', subj, `Narration refers to the ${namedCourt.name}; its building sets the scene.`, inSeg.includes(namedCourt.key) ? 0.84 : 0.6, {
           entities: [namedCourt.key],
-          requiredAny: [namedCourt.name, ...namedCourt.aliases],
+          requiredAny: specificNames(namedCourt),
           headTerms: ['building', 'court', 'courthouse', 'hall', 'chamber'],
           terms: contentTerms(`${subj} ${namedCourt.description ?? ''}`),
           year,
@@ -399,7 +419,7 @@ export function planSegments(input: PlannerInput): SegmentPlan[] {
       const c = baseConcept(context.niche === 'business' ? 'building' : 'archival_photo', subj, `Narration concerns ${o.name}.`, isExplicit ? 0.74 : isResolved ? 0.52 : 0.42, {
         entities: [o.key],
         requiredTerms: [],
-        requiredAny: [o.name, ...o.aliases],
+        requiredAny: specificNames(o),
         terms: contentTerms(`${o.name} ${o.description ?? ''}`),
         year,
       });
@@ -459,7 +479,7 @@ export function planSegments(input: PlannerInput): SegmentPlan[] {
       // "Apollo 11 launch 1969", "Brooklyn Bridge opening 1883": the subject plus the event, not raw verbs.
       const subjectName = topicEntity && topicEntity.kind !== 'person' && !/war|battle|riot|protest|election/i.test(noun) ? topicEntity.name : localPlace?.name ?? '';
       const subj = `${subjectName} ${noun} ${year ?? ''}`.replace(/\s+/g, ' ').trim();
-      const evScore = RX.event.test(segText) ? (years.length ? 0.86 : 0.76) : 0.5;
+      const evScore = RX.event.test(segText) ? (years.length || period.source === 'inherited' || period.source === 'sentence' ? 0.86 : 0.76) : 0.5;
       const c = baseConcept('archival_photo', subj, `Narration describes a ${noun}; archival imagery of the event.`, evScore, {
         role: 'event',
         place: localPlace?.name,
@@ -532,11 +552,16 @@ export function planSegments(input: PlannerInput): SegmentPlan[] {
     const nps = nounPhrases(contextText).filter((np) => {
       const k = key(np);
       if (PERSON_ROLE.test(np)) return false; // any photo would show some other, specific person
+      if (NUMBER_WORDS.test(np)) return false; // "twenty-four", "three weeks": nothing to show
       return !context.entities.some((e) => e.key === k || k.includes(e.key) || e.aliases.some((a) => key(a) === k)) && np.split(' ').some((w) => /\p{L}{4,}/u.test(w) && !VISUALLY_EMPTY.has(stem(w.toLowerCase())));
     });
     for (const np of nps.slice(0, 2)) {
       const subj = ctxPlace && !RX.science.test(np) ? `${np} ${ctxPlace}` : np;
-      const c = baseConcept('contextual', subj, `Supporting imagery for “${np}”.`, 0.38, { terms: contentTerms(subj), headTerms: [np.split(' ').slice(-1)[0].toLowerCase()], place: ctxPlace || undefined, year });
+      // Every content word of the phrase must be in the metadata ("gang guide" ≠ "Badgemaker guide").
+      const npWords = np.split(/\s+/);
+      const head = npWords[npWords.length - 1];
+      const required = uniq([...npWords.filter((w) => /\p{L}{3,}/u.test(w) && !STOPWORDS.has(w.toLowerCase()) && !VISUALLY_EMPTY.has(stem(w.toLowerCase()))), /\p{L}{3,}/u.test(head) ? head : ''].filter(Boolean));
+      const c = baseConcept('contextual', subj, `Supporting imagery for “${np}”.`, 0.38, { terms: contentTerms(subj), requiredTerms: required.slice(0, 3), headTerms: [np.split(' ').slice(-1)[0].toLowerCase()], place: ctxPlace || undefined, year });
       const withTopic = topicEntity && topicEntity.kind !== 'person' && !key(np).includes(topicEntity.key) ? `${np} ${topicEntity.name}` : '';
       c.queries = { exact: uniq([withTopic, subj].filter(Boolean)), expanded: [np], archival: uniq([withTopic, np].filter(Boolean)), contextual: [np] };
       concepts.push(c);
@@ -578,6 +603,12 @@ export function planSegments(input: PlannerInput): SegmentPlan[] {
       c.queries.expanded = uniq(c.queries.expanded.map((q) => q.trim()).filter((q) => q.length > 1 && !c.queries.exact.includes(q)));
       c.queries.archival = uniq(c.queries.archival.map((q) => q.trim()).filter((q) => q.length > 1));
       c.queries.contextual = uniq(c.queries.contextual.map((q) => q.trim()).filter((q) => q.length > 1));
+    }
+
+    // A place mentioned as the setting of an event in this timestamp is secondary to the event itself
+    // ("the crew splashed down in the Pacific Ocean" → the splashdown, not a picture of the ocean).
+    if (concepts.some((c) => roleOf(c) === 'event' && c.score >= 0.76)) {
+      for (const c of concepts) if (c.type === 'location') c.score -= 0.15;
     }
 
     // Deduplicate concepts by subject, keep best score

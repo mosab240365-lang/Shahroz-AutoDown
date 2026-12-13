@@ -98,8 +98,10 @@ export function scoreCandidate(c: Candidate, concept: VisualConcept, sc: ScoreCo
     factors.push(v.factor);
   } else if (c.pass !== 'direct') {
     // Required terms must be present in the metadata.
+    const stems = new Set(contentTerms(text));
     for (const t of concept.requiredTerms) {
-      if (!containsPhrase(text, t)) return reject(`Metadata does not mention “${t}”`);
+      // Exact word, or the same word stem ("guides" for "guide").
+      if (!containsPhrase(text, t) && !(t.split(/\s+/).length === 1 && stems.has(stemTerm(t.toLowerCase())))) return reject(`Metadata does not mention “${t}”`);
     }
   }
   for (const check of [unusableCheck, locationCheck, unrelatedPersonCheck]) {

@@ -59,9 +59,13 @@ export function periodCheck(c: Candidate, concept: VisualConcept, period: StoryP
       // A later photo of the same person is acceptable but less faithful.
       return { factor: 0.85, note: `Photo from ${year}; narration is about ${label}` };
     }
+    // Context shots for an old period must be period imagery; only a place that still stands may be shown as it is today.
+    if (role !== 'establishing' && role !== 'geography' && end < 1950) return { reject: `Modern image (${year}) for a ${label} passage` };
     return { factor: role === 'establishing' ? 0.82 : 0.75, note };
   }
   if (start !== undefined && year < start - 40 && (role === 'event' || role === 'record')) return { factor: 0.6, note: `Image from ${year} predates the ${label} passage` };
+  // A much older picture (a 19th-century engraving for a 2001 passage) misleads as much as a modern one.
+  if (start !== undefined && year < start - 50 && role !== 'person' && role !== 'geography') return { reject: `Image from ${year} is far older than the ${label} passage` };
   return { factor: 1 };
 }
 
@@ -69,6 +73,17 @@ export function periodCheck(c: Candidate, concept: VisualConcept, period: StoryP
 
 const NOT_DEPICTED_REL =
   '(?:grave|graves|tomb|tombstone|headstone|house|home|residence|birthplace|childhood home|statue|bust|memorial|monument|plaque|marker|funeral|signature|autograph|son|daughter|wife|husband|mother|father|brother|sister|widow|grandson|granddaughter|car|office|street|avenue|school|library|award|book|album|cover|papers|collection|estate|portrait painting|mural)';
+
+// Things named after a person ("John A. Roebling Suspension Bridge", "Emily Warren Roebling plaque").
+const NAMED_AFTER = '(?:\\s+[\\p{L}.-]+){0,2}?\\s+(?:bridge|building|hall|plaque|statue|bust|memorial|monument|marker|house|home|residence|school|high school|university|college|library|museum|street|avenue|road|park|square|center|centre|airport|station|stadium|award|prize|medal|foundation|institute|courthouse|grave|tomb|headstone|cemetery|signature|autograph|papers|collection|estate|ship)\\b';
+// Titles that describe an object, not a photograph of a person.
+const NON_PORTRAIT = /\b(map|maps|diagram|plan|plans|chart|blueprint|patent|letter|letters|document|registration card|draft card|card|certificate|newspaper|page|cover|stamp|coin|banknote|logo|signature|autograph|drawing of|sketch of|plaque|statue|bust|grave|tomb|headstone|house|residence|bridge|building|ship|car|book|manuscript|deed|ticket|poster|caricature|cartoon)\b/i;
+const PORTRAIT_WORDS = /\b(portrait|photo(?:graph)?|picture|headshot|head shot|close-?up|in \d{4}|c\.\s?\d{4}|circa|with|and|crew|at|speaking|smiling|seated|standing)\b/i;
+
+/** "P.T. Barnum" and "P. T. Barnum" are the same name. */
+function normInitials(s: string): string {
+  return s.replace(/\b(\p{Lu})\.\s?(?=\p{Lu})/gu, '$1. ');
+}
 
 function escapeRx(s: string) {
   return s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
@@ -84,20 +99,31 @@ export function verifyPerson(c: Candidate, concept: VisualConcept, person: Entit
   if (c.pass === 'direct' && person?.imageFile && concept.subjectKey === person.key && (person.matchConfidence ?? 0) >= 0.6) {
     return { level: 'wikidata', detail: `Image of Wikidata item ${person.wikidataId ?? ''} (${person.description ?? name})`.trim(), factor: 1 };
   }
-  const fullNames = [name, ...(person?.aliases ?? []).filter((a) => a.trim().split(/\s+/).length >= 2)];
-  const caption = `${c.title} ${c.description}`;
+  const fullNames = [name, ...(person?.aliases ?? []).filter((a) => a.trim().split(/\s+/).length >= 2)].map(normInitials);
+  const caption = normInitials(`${c.title} ${c.description}`);
+  const title = normInitials(c.title);
   // "Statue of X", "X's grave", "son of X": the name is there but the person is not shown.
   for (const n of fullNames) {
     const rel = new RegExp(`\\b${NOT_DEPICTED_REL}\\s+(?:of|for)\\s+(?:the\\s+)?${escapeRx(n)}`, 'i');
     const poss = new RegExp(`${escapeRx(n)}(?:'s|’s)\\s+${NOT_DEPICTED_REL}\\b`, 'i');
     if (rel.test(caption) || poss.test(caption)) return { reject: `Mentions ${name} but shows something else (grave, statue, relative or property)` };
+    if (new RegExp(`${escapeRx(n)}${NAMED_AFTER}`, 'iu').test(title)) return { reject: `${name} is in the title, but the file shows something named after them` };
+    // "Buzz Aldrin by Neil Armstrong": the name is the photographer, not the subject.
+    const occurrences = [...title.matchAll(new RegExp(`(\\S+\\s+)?${escapeRx(n)}`, 'giu'))];
+    if (occurrences.length && occurrences.every((m) => /^(?:by|from|photographer|credit)\s+$/i.test(m[1] ?? ''))) return { reject: `${name} took or supplied the photo; it shows someone else` };
+  }
+  // A map, card, letter or object connected with the person is not a picture of them.
+  if (NON_PORTRAIT.test(title) && !PORTRAIT_WORDS.test(title.replace(new RegExp(fullNames.map(escapeRx).join('|'), 'gi'), ''))) {
+    return { reject: `Shows an object connected with ${name} (${title.match(NON_PORTRAIT)?.[0]}), not ${name}` };
   }
   const reversed = fullNames.map((n) => {
     const parts = n.split(/\s+/);
     return parts.length >= 2 ? `${parts[parts.length - 1]}, ${parts.slice(0, -1).join(' ')}` : '';
   });
   const captionHit = fullNames.some((n) => mentionsAsEntity(caption, n, known)) || reversed.some((r) => r && caption.toLowerCase().includes(r.toLowerCase()));
-  const category = c.tags.find((t) => fullNames.some((n) => normalizeKey(t) === normalizeKey(n) || normalizeKey(t).startsWith(`${normalizeKey(n)} `)));
+  // Commons categories about the person, not about their works ("Washington Roebling" yes,
+  // "Bridges by Washington Roebling" / "Washington Roebling Bridge" no).
+  const category = c.tags.find((t) => fullNames.some((n) => normalizeKey(t) === normalizeKey(n) || /^(?:in|at|with|during)\b|^\d{4}$/.test(normalizeKey(t).slice(normalizeKey(n).length + 1)) && normalizeKey(t).startsWith(`${normalizeKey(n)} `)));
   if (!captionHit && !category) return { reject: `Identity not verified: caption does not name ${name} in full` };
   const { year } = candidateYear(c);
   if (year && person?.year && person.year > 1000 && year < person.year) return { reject: `Image from ${year} predates ${name} (born ${person.year})` };
@@ -158,6 +184,9 @@ export function unusableCheck(c: Candidate, concept: VisualConcept, ctx: GlobalC
     const allowedLogo = (m === 'logo' || m === 'wordmark') && ctx.niche === 'business';
     if (!allowedMap && !allowedSeal && !allowedLogo) return { reject: `Unusable as a full-screen visual (${m})` };
   }
+  // Vector drawings (flags, emblems, icons, diagrams) are not photographs of places, people or events.
+  const role = roleOf(concept);
+  if (c.drawing && (role === 'establishing' || role === 'person' || role === 'event')) return { reject: 'Vector drawing (emblem, icon or diagram), not a photograph' };
   if (c.kind === 'image' && c.width && c.height) {
     const r = c.width / c.height;
     if (r > 4.5 || r < 0.25) return { reject: `Unusable shape (${c.width}×${c.height})` };

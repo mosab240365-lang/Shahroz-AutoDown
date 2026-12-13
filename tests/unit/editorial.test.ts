@@ -224,3 +224,48 @@ describe('gap recovery selection', () => {
     expect(needsRecovery({ status: 'done', selected: cand({}), concept: concept({}) })).toBe(false);
   });
 });
+
+describe('regressions found in the live evaluation', () => {
+  const known = new Set(['washington', 'roebling', 'john', 'emily', 'warren', 'neil', 'armstrong', 'barnum', 'charles', 'hamilton', 'houston']);
+  const person = (name: string, extra: Partial<Entity> = {}): Entity => ({ key: name.toLowerCase(), name, kind: 'person', mentions: 2, firstSegment: 0, segments: [], aliases: [], ...extra });
+  const portraitOf = (name: string) => concept({ type: 'portrait', subject: name, subjectKey: name.toLowerCase(), entities: [name.toLowerCase()] });
+  const rejected = (title: string, name: string, extra: Partial<Candidate> = {}, ent: Partial<Entity> = {}) => 'reject' in verifyPerson(cand({ title, ...extra }), portraitOf(name), person(name, ent), known);
+
+  it('does not mistake things named after a person for the person', () => {
+    expect(rejected('John A. Roebling Suspension Bridge 2', 'John A. Roebling')).toBe(true);
+    expect(rejected('Emily Warren Roebling plaque - Brookling Bridge, New York City', 'Emily Warren Roebling')).toBe(true);
+    expect(rejected("P.T. Barnum's residence, Bridgeport, Ct.", 'P. T. Barnum')).toBe(true);
+  });
+  it('does not take maps, cards or the photographer credit as a portrait', () => {
+    expect(rejected('Battle of Antietam map', 'Washington Roebling', { tags: ['Washington Roebling'] })).toBe(true);
+    expect(rejected('World War I Draft Registration Card for Charles Hamilton Houston - NARA', 'Charles Hamilton Houston')).toBe(true);
+    expect(rejected('Buzz Aldrin by Neil Armstrong', 'Neil Armstrong')).toBe(true);
+    // Real portraits still pass
+    expect(rejected('Brooklyn Museum - Portrait of Emily Warren Roebling', 'Emily Warren Roebling')).toBe(false);
+    expect(rejected('Apollo 11 Crew', 'Michael Collins', { tags: ['Michael Collins in 1969'] })).toBe(false);
+  });
+  it('rejects vector emblems for location shots and modern context for old periods', () => {
+    const loc = concept({ type: 'location', subject: 'California' });
+    expect('reject' in unusableCheck(cand({ title: 'Bear of California (black)', drawing: true }), loc, ctx1880)).toBe(true);
+    const ctxConcept = concept({ type: 'contextual', subject: 'air pressure' });
+    expect('reject' in periodCheck(cand({ title: 'B-Roll Footage', year: 2023 }), ctxConcept, { year: 1870, from: 1870, to: 1870, source: 'segment' })).toBe(true);
+  });
+  it('requires every word of a contextual phrase and skips number phrases', async () => {
+    const { plans } = await plan(UBN_TITLE, UBN_SCRIPT);
+    const guide = plans.flatMap((p) => p.concepts).find((c) => c.type === 'contextual' && /gang guide/i.test(c.subject));
+    if (guide) expect(guide.requiredTerms).toEqual(expect.arrayContaining(['gang', 'guide']));
+    for (const p of plans) for (const c of p.concepts) expect(c.subject).not.toMatch(/^(twenty-four|three weeks)$/i);
+  });
+  it('never draws a comparison map of a place and something inside it', async () => {
+    const { plans } = await plan(BRIDGE_TITLE, BRIDGE_SCRIPT);
+    for (const p of plans) for (const c of p.concepts) expect(c.subject).not.toBe('Map: Brooklyn Bridge vs Brooklyn');
+  });
+});
+
+describe('period accuracy in both directions', () => {
+  it('rejects a 19th-century engraving for a 2001 passage', () => {
+    const loc = concept({ type: 'location', subject: 'New York' });
+    expect('reject' in periodCheck(cand({ title: 'New York, bird’s-eye view', year: 1876 }), loc, { year: 2001, from: 2001, to: 2001, source: 'inherited' })).toBe(true);
+    expect(periodCheck(cand({ title: 'New York skyline', year: 1998 }), loc, { year: 2001, from: 2001, to: 2001, source: 'inherited' })).toEqual({ factor: 1 });
+  });
+});
