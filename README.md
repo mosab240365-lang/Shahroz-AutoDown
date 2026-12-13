@@ -96,6 +96,28 @@ press **FIND & DOWNLOAD VISUALS**. Everything else happens automatically.
   maps, stock, text cards…) and sources as *Favourite* or *Avoid*. Your 👍/👎 votes adjust future
   rankings, and visuals you rejected are never picked again. All of this stays in your browser.
 
+## Measured results (1.1.0 vs 1.0.0)
+
+Four real scripts (44 timestamps): the United Blood Nation acceptance script, the building of the
+Brooklyn Bridge, Thurgood Marshall and Apollo 11. They ran live on GitHub Actions through both
+versions and were scored with the same yardsticks. Full per-timestamp picks are in
+[eval/REPORT.md](eval/REPORT.md).
+
+| Metric | 1.0.0 | 1.1.0 |
+|---|---:|---:|
+| Licensed media (real photos/footage) | 39 | 40 |
+| Text cards (no licensed match) | 3 | 1 |
+| Period violations (image from the wrong era for a record/event) | 5 | 0 |
+| Portraits without identity evidence | 8 | 0 |
+| Unrelated people shown | 5 | 0 |
+| Portraits with identity evidence (Wikidata / full-name caption / category) | 0 | 14 |
+| Modern views clearly labelled | 0 | 7 |
+| Back-to-back timestamps with the same kind of visual | 10 | 4 |
+| Same work used twice | 1 | 0 |
+
+Every violation count is measured by the 1.1.0 checks, applied identically to both versions'
+picks, so they show what 1.1.0 prevents rather than independent ground truth.
+
 ## Output layout
 
 ```
@@ -186,6 +208,13 @@ project files, reports, logs or the package.
 - **Editorial judgement is rule-based.** Scenes, roles, periods and identity checks come from the text
   and the sources' metadata. They follow consistent rules but can't match a human editor's taste
   in every case; use 👍/👎, Search again and Choose to correct picks.
+- **Stricter checks cost time and some coverage.** Rejecting unverifiable people, wrong periods and
+  look-alike names means more candidates are tried, and gap recovery runs a second search. Expect a
+  project to take longer than in 1.0. When nothing trustworthy is found, a timestamp gets a
+  narration text card rather than a doubtful photo.
+- **Gap recovery may choose general B-roll.** When nothing specific exists (for example, no free
+  photo of a private individual), recovery can pick a view of the story's place or period. Check
+  recovered rows (tagged *recovered automatically*).
 - **Undated images can't be period-checked.** When a source gives no date and the title has no year,
   the image is judged on its other metadata. Commons dates are sometimes upload or scan dates.
 - **Relevance is judged from metadata, not image content.** There is no CLIP or vision model,
