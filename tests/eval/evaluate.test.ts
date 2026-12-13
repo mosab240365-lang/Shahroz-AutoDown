@@ -7,7 +7,7 @@ import { it } from 'vitest';
 import { createHash } from 'node:crypto';
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { join, resolve } from 'node:path';
-import { periodCheck, unrelatedPersonCheck, verifyPerson } from '../../src/shared/rank/checks';
+import { periodCheck, sensitiveCheck, unrelatedPersonCheck, verifyPerson } from '../../src/shared/rank/checks';
 import { conceptCategory, periodEnd } from '../../src/shared/nlp/story';
 import { parseScript } from '../../src/shared/parser/timestamps';
 import { buildGlobalContext } from '../../src/shared/nlp/context';
@@ -67,6 +67,7 @@ type Row = {
   periodViolation?: string;
   unverifiedPerson?: string;
   unrelatedPerson?: string;
+  sensitive?: string;
 };
 
 function measure(rows: Row[]) {
@@ -82,6 +83,7 @@ function measure(rows: Row[]) {
     maxRun = Math.max(maxRun, run);
   }
   const ids = media.map((r) => r.page);
+  const titles = media.map((r) => (r.title ?? '').toLowerCase().replace(/\(\d+\)|[^a-z0-9]+/g, ' ').trim().slice(0, 48));
   return {
     timestamps: rows.length,
     licensedMedia: media.length,
@@ -96,6 +98,8 @@ function measure(rows: Row[]) {
     unverifiedPortraits: rows.filter((r) => r.unverifiedPerson).length,
     unrelatedPeople: rows.filter((r) => r.unrelatedPerson).length,
     duplicateMedia: ids.length - new Set(ids).size,
+    sameWorkTwice: titles.length - new Set(titles).size,
+    tragedyImageryMisused: rows.filter((r) => r.sensitive).length,
     portraitsVerified: rows.filter((r) => r.verification).length,
     modernViewsLabelled: rows.filter((r) => r.periodNote).length,
   };
@@ -155,13 +159,15 @@ it('live evaluation on real scripts', async () => {
         }
         const u = unrelatedPersonCheck(pick, concept, context);
         if ('reject' in u) row.unrelatedPerson = u.reject;
+        const t = sensitiveCheck(pick, concept, plan.contextText);
+        if ('reject' in t) row.sensitive = t.reject;
       }
       return row;
     });
     const seconds = Math.round((Date.now() - t0) / 1000);
     all[sc.id] = { seconds, metrics: measure(rows), rows };
     console.log(`\n### ${LABEL} · ${sc.title} (${seconds}s)`);
-    console.table(rows.map((r) => ({ ts: r.ts, cat: r.category, concept: r.concept.slice(0, 40), pick: (r.title ?? r.kind).slice(0, 50), src: r.provider ?? '', flags: [r.periodViolation && 'PERIOD', r.unverifiedPerson && 'UNVERIFIED', r.unrelatedPerson && 'UNRELATED', r.recovered && 'recovered'].filter(Boolean).join(',') })));
+    console.table(rows.map((r) => ({ ts: r.ts, cat: r.category, concept: r.concept.slice(0, 40), pick: (r.title ?? r.kind).slice(0, 50), src: r.provider ?? '', flags: [r.periodViolation && 'PERIOD', r.unverifiedPerson && 'UNVERIFIED', r.unrelatedPerson && 'UNRELATED', r.sensitive && 'TRAGEDY', r.recovered && 'recovered'].filter(Boolean).join(',') })));
     console.log(JSON.stringify(all[sc.id].metrics));
     writeFileSync(join(OUT, `results-${LABEL}.json`), JSON.stringify(all, null, 1));
   }

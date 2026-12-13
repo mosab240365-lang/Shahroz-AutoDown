@@ -292,7 +292,7 @@ export function planSegments(input: PlannerInput): SegmentPlan[] {
     const sharedTerms = contentTerms(contextText).filter((t) => !VISUALLY_EMPTY.has(t));
 
     // 1. Named people → verified portrait
-    for (const p of [...ePersons, ...contextual.filter((e) => e.kind === 'person')]) {
+    for (const p of [...ePersons, ...contextual.filter((e) => e.kind === 'person')].filter((e) => e.name.includes(' ') || (e.wikidataId && (e.matchConfidence ?? 0) >= 0.6 && e.imageFile))) {
       const isExplicit = ePersons.includes(p);
       const parts = p.name.split(/\s+/);
       const c = baseConcept('portrait', p.name, isExplicit ? `Narration names ${p.name}; a verified photograph identifies him or her.` : `Narration refers back to ${p.name}.`, isExplicit ? 1.0 : 0.55, {

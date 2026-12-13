@@ -75,10 +75,10 @@ const NOT_DEPICTED_REL =
   '(?:grave|graves|tomb|tombstone|headstone|house|home|residence|birthplace|childhood home|statue|bust|memorial|monument|plaque|marker|funeral|signature|autograph|son|daughter|wife|husband|mother|father|brother|sister|widow|grandson|granddaughter|car|office|street|avenue|school|library|award|book|album|cover|papers|collection|estate|portrait painting|mural)';
 
 // Things named after a person ("John A. Roebling Suspension Bridge", "Emily Warren Roebling plaque").
-const NAMED_AFTER = '(?:\\s+[\\p{L}.-]+){0,2}?\\s+(?:bridge|building|hall|plaque|statue|bust|memorial|monument|marker|house|home|residence|school|high school|university|college|library|museum|street|avenue|road|park|square|center|centre|airport|station|stadium|award|prize|medal|foundation|institute|courthouse|grave|tomb|headstone|cemetery|signature|autograph|papers|collection|estate|ship)\\b';
+const NAMED_AFTER = '(?:\\s+[\\p{L}.&-]+){0,3}?\\s+(?:plant|factory|mill|mills|works|company|co|corporation|inc|sons|mine|shop|store|hotel|bridge|building|hall|plaque|statue|bust|memorial|monument|marker|house|home|residence|school|high school|university|college|library|museum|street|avenue|road|park|square|center|centre|airport|station|stadium|award|prize|medal|foundation|institute|courthouse|grave|tomb|headstone|cemetery|signature|autograph|papers|collection|estate|ship)\\b';
 // Titles that describe an object, not a photograph of a person.
-const NON_PORTRAIT = /\b(map|maps|diagram|plan|plans|chart|blueprint|patent|letter|letters|document|registration card|draft card|card|certificate|newspaper|page|cover|stamp|coin|banknote|logo|signature|autograph|drawing of|sketch of|plaque|statue|bust|grave|tomb|headstone|house|residence|bridge|building|ship|car|book|manuscript|deed|ticket|poster|caricature|cartoon)\b/i;
-const PORTRAIT_WORDS = /\b(portrait|photo(?:graph)?|picture|headshot|head shot|close-?up|in \d{4}|c\.\s?\d{4}|circa|with|and|crew|at|speaking|smiling|seated|standing)\b/i;
+const NON_PORTRAIT = /\b(map|maps|diagram|plan|plans|chart|blueprint|patent|letter|letters|document|registration card|draft card|card|certificate|newspaper|page|cover|stamp|coin|banknote|logo|signature|autograph|drawing of|sketch of|plaque|statue|bust|grave|tomb|headstone|house|residence|bridge|building|ship|car|book|manuscript|deed|ticket|poster|caricature|cartoon|plant|factory|mill|abandoned|ruins|racer|automobile)\b/i;
+const PORTRAIT_WORDS = /\b(portrait|photo(?:graph)?|picture|headshot|head shot|close-?up|in \d{4}|c\.\s?\d{4}|circa|with his|with her|crew|speaking|smiling|seated|standing|posing)\b/i;
 
 /** "P.T. Barnum" and "P. T. Barnum" are the same name. */
 function normInitials(s: string): string {
@@ -87,6 +87,11 @@ function normInitials(s: string): string {
 
 function escapeRx(s: string) {
   return s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+}
+
+/** Regex source for a name that tolerates missing dots after initials ("John A Roebling"). */
+function nameRx(n: string): string {
+  return escapeRx(n).replace(/(\b\p{Lu})\\\./gu, '$1\\.?');
 }
 
 /**
@@ -104,16 +109,19 @@ export function verifyPerson(c: Candidate, concept: VisualConcept, person: Entit
   const title = normInitials(c.title);
   // "Statue of X", "X's grave", "son of X": the name is there but the person is not shown.
   for (const n of fullNames) {
-    const rel = new RegExp(`\\b${NOT_DEPICTED_REL}\\s+(?:of|for)\\s+(?:the\\s+)?${escapeRx(n)}`, 'i');
-    const poss = new RegExp(`${escapeRx(n)}(?:'s|’s)\\s+${NOT_DEPICTED_REL}\\b`, 'i');
+    const rel = new RegExp(`\\b${NOT_DEPICTED_REL}\\s+(?:of|for)\\s+(?:the\\s+)?${nameRx(n)}`, 'iu');
+    const poss = new RegExp(`${nameRx(n)}(?:'s|’s)\\s+${NOT_DEPICTED_REL}\\b`, 'iu');
     if (rel.test(caption) || poss.test(caption)) return { reject: `Mentions ${name} but shows something else (grave, statue, relative or property)` };
-    if (new RegExp(`${escapeRx(n)}${NAMED_AFTER}`, 'iu').test(title)) return { reject: `${name} is in the title, but the file shows something named after them` };
+    if (new RegExp(`${nameRx(n)}${NAMED_AFTER}`, 'iu').test(title)) return { reject: `${name} is in the title, but the file shows something named after them` };
+    // "Washington A. Roebling II", "John Smith Jr.": a different person with the same name.
+    const gen = new RegExp(`${nameRx(n)},?\\s+(II|III|IV|Jr\\.?|Sr\\.?|Junior|Senior)\\b`, 'u').exec(title);
+    if (gen && !new RegExp(`\\b${escapeRx(gen[1])}`).test(name)) return { reject: `Shows ${n} ${gen[1]}, a different person with the same name` };
     // "Buzz Aldrin by Neil Armstrong": the name is the photographer, not the subject.
-    const occurrences = [...title.matchAll(new RegExp(`(\\S+\\s+)?${escapeRx(n)}`, 'giu'))];
+    const occurrences = [...title.matchAll(new RegExp(`(\\S+\\s+)?${nameRx(n)}`, 'giu'))];
     if (occurrences.length && occurrences.every((m) => /^(?:by|from|photographer|credit)\s+$/i.test(m[1] ?? ''))) return { reject: `${name} took or supplied the photo; it shows someone else` };
   }
   // A map, card, letter or object connected with the person is not a picture of them.
-  if (NON_PORTRAIT.test(title) && !PORTRAIT_WORDS.test(title.replace(new RegExp(fullNames.map(escapeRx).join('|'), 'gi'), ''))) {
+  if (NON_PORTRAIT.test(title) && !PORTRAIT_WORDS.test(title.replace(new RegExp(fullNames.map(nameRx).join('|'), 'giu'), ''))) {
     return { reject: `Shows an object connected with ${name} (${title.match(NON_PORTRAIT)?.[0]}), not ${name}` };
   }
   const reversed = fullNames.map((n) => {
@@ -124,6 +132,8 @@ export function verifyPerson(c: Candidate, concept: VisualConcept, person: Entit
   // Commons categories about the person, not about their works ("Washington Roebling" yes,
   // "Bridges by Washington Roebling" / "Washington Roebling Bridge" no).
   const category = c.tags.find((t) => fullNames.some((n) => normalizeKey(t) === normalizeKey(n) || /^(?:in|at|with|during)\b|^\d{4}$/.test(normalizeKey(t).slice(normalizeKey(n).length + 1)) && normalizeKey(t).startsWith(`${normalizeKey(n)} `)));
+  // A one-word name ("Columbia", "Moses") can't be verified from a caption: only the entity's own image counts.
+  if (fullNames.every((n) => n.trim().split(/\s+/).length < 2)) return { reject: `${name} is a single name; only a verified Wikidata image can identify them` };
   if (!captionHit && !category) return { reject: `Identity not verified: caption does not name ${name} in full` };
   const { year } = candidateYear(c);
   if (year && person?.year && person.year > 1000 && year < person.year) return { reject: `Image from ${year} predates ${name} (born ${person.year})` };
@@ -165,7 +175,8 @@ export function unrelatedPersonCheck(c: Candidate, concept: VisualConcept, ctx: 
   if (!strangers.length) return { factor: 1 };
   const bare = c.title.replace(/[\d_().,-]+/g, ' ').replace(/\s+/g, ' ').trim();
   const titleIsName = strangers.some((n) => bare.length <= n.length + 12);
-  if (concept.type === 'portrait' || PORTRAIT_HINT.test(`${c.title} ${c.description}`) || titleIsName) {
+  const crimeStory = ctx.niche === 'true_crime';
+  if (concept.type === 'portrait' || crimeStory || PORTRAIT_HINT.test(`${c.title} ${c.description}`) || titleIsName) {
     return { reject: `Shows ${strangers[0]}, who is not part of this story` };
   }
   return { factor: 0.85 };
@@ -192,6 +203,18 @@ export function unusableCheck(c: Candidate, concept: VisualConcept, ctx: GlobalC
     if (r > 4.5 || r < 0.25) return { reject: `Unusable shape (${c.width}×${c.height})` };
   }
   return { factor: 1 };
+}
+
+// Imagery of tragedies is never used as generic B-roll; only when the narration is about that event.
+const SENSITIVE = /\b(september 11|sept\.? 11|9\/11|ground zero|world trade center (?:attack|collapse|site|ruins)|terror(?:ist)? attacks?|holocaust|genocide|massacre|mass shooting|bombing victims|casualt(?:y|ies)|corpses?|dead bod(?:y|ies)|funeral|memorial service|vigil|wreckage|september 1[1-9],? 2001)\b/i;
+
+export function sensitiveCheck(c: Candidate, concept: VisualConcept, narration: string): CheckResult {
+  if (c.provider === 'generated') return { factor: 1 };
+  const m = `${c.title} ${c.description} ${c.tags.join(' ')}`.match(SENSITIVE)?.[0];
+  if (!m) return { factor: 1 };
+  const words = m.toLowerCase().split(/[^a-z0-9]+/).filter((w) => w.length > 3 && !/^\d+$/.test(w));
+  const about = words.some((w) => narration.toLowerCase().includes(w)) || SENSITIVE.test(`${narration} ${concept.subject}`);
+  return about ? { factor: 1 } : { reject: `Shows a tragedy (${m}) that the narration is not about` };
 }
 
 /** Rejects photos taken far away from the place the narration is about. */

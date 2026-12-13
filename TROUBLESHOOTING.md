@@ -47,3 +47,38 @@ activity log.
 ### Reset everything
 Remove the extension and load it again. That deletes all projects, settings and keys stored
 by the extension. Downloaded files stay on disk.
+
+### A visual is wrong for its timestamp
+Use the row's buttons. None of them restarts the project, and the file keeps its timestamp name:
+- **Search again…**: searches this timestamp again. You can type what you want to see, for
+  example "Brooklyn Bridge under construction 1878".
+- **Reject & replace**: never uses that visual again, in any project, and finds another.
+- **Choose**: picks one of the candidates already found.
+
+A visual you chose or 👍'd is locked: Retry missing and gap recovery leave it alone.
+
+### Too many portraits, maps, stock photos or text cards
+Open **Advanced settings → Your preferences**:
+- Mark the visual type as **Avoid**: it is used only when nothing else fits.
+- Mark a source as **Avoid**: it is not searched at all.
+
+👍/👎 on individual picks teach the same thing gradually.
+
+### A photo is labelled "Modern view"
+The narration describes an earlier period, but the only fitting licensed image of that place is
+newer. The extension uses modern views only for places and context, never for historical events,
+records or people, and labels them in the dashboard and in `Reports/Sources.csv`. Use
+**Search again…** with a period description, or **Choose**, if you'd rather not use it.
+
+### A named person got a text card instead of a photo
+No licensed image could be verified as that exact person. The extension needs one of three things:
+- the person's own Wikidata image;
+- a caption naming them in full;
+- a Commons category for them.
+
+It refuses to guess from a surname or to show a relative. Add a photo manually, or use
+**Search again…** with the person's full name.
+
+### Reset what the extension has learned
+**Advanced settings → Your preferences → Reset all preferences** (or *Clear learned feedback* /
+*Forget rejected visuals*).

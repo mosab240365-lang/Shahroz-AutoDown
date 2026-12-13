@@ -134,12 +134,15 @@ export async function researchSegment(plan: SegmentPlan, segmentDuration: number
     }
 
     const pool = new Map<string, Candidate>();
-    const sc = { context, settings, segmentDuration, recent: state.recent, usedIds: state.usedIds, entities: deps.entities, prefs: deps.prefs, recentCats: state.recentCats, excludeIds: deps.excludeIds };
+    const sc = { context, settings, segmentDuration, recent: state.recent, usedIds: state.usedIds, entities: deps.entities, prefs: deps.prefs, recentCats: state.recentCats, excludeIds: deps.excludeIds, narration: plan.contextText };
     const add = (cands: Candidate[]) => {
       for (const c of cands) {
         if (pool.has(c.id)) continue;
         const nu = c.mediaUrl ? normalizeMediaUrl(c.mediaUrl) : '';
-        if (state.usedIds.has(c.id) || (nu && state.usedUrls.has(nu))) {
+        // Same work already used under another file (e.g. two scans of one print).
+        const tk = titleKey(c.title);
+        const sameWork = tk.length > 12 && state.recent.some((r) => titleKey(r.title) === tk);
+        if (state.usedIds.has(c.id) || (nu && state.usedUrls.has(nu)) || sameWork) {
           state.duplicatesRejected++;
           continue;
         }
@@ -266,6 +269,14 @@ export async function researchSegment(plan: SegmentPlan, segmentDuration: number
     passesRun,
     missingReason: review.length ? 'Relevant media found only with unclear or restrictive rights — see review links' : 'No sufficiently relevant, eligible media found in the enabled sources',
   };
+}
+
+function titleKey(t: string): string {
+  return t
+    .toLowerCase()
+    .replace(/\(\d+\)|\b\d{6,}\b|[^a-z0-9]+/g, ' ')
+    .trim()
+    .slice(0, 48);
 }
 
 /** Plan order adjusted by actual variety so far and by the user's preferences (stable for ties). */

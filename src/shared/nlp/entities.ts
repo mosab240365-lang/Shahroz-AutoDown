@@ -82,6 +82,11 @@ export function extractEntities(stream: NarrationStream, title: string): Entity[
     mentions.push({ name, pos: m.index ?? 0, hint: 'event' });
     caseSpans.push([m.index ?? 0, (m.index ?? 0) + m[0].length]);
   }
+  // "Washington, D.C." is one place, not "Washington" plus "D.C".
+  for (const m of text.matchAll(/\bWashington,?\s+D\.\s?C\.?/g)) {
+    mentions.push({ name: 'Washington, D.C.', pos: m.index ?? 0, hint: 'place' });
+    caseSpans.push([m.index ?? 0, (m.index ?? 0) + m[0].length]);
+  }
   const inCase = (pos: number) => caseSpans.some(([a, b]) => pos >= a && pos < b);
   // A capitalised word, or an initial such as the "A." in "John A. Roebling" / "P. T. Barnum".
   const W = String.raw`(?:[\p{Lu}]\.(?=[ \t]+[\p{Lu}])|[\p{Lu}](?:[\p{L}\p{M}'’\-]|\.(?=\p{Lu}))*)`;

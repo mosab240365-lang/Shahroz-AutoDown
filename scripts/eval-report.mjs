@@ -26,7 +26,9 @@ const keys = [
   ['distinctCategories', 'Distinct visual categories', 'up'],
   ['adjacentSameCategory', 'Back-to-back same category', 'down'],
   ['longestSameCategoryRun', 'Longest same-category run', 'down'],
-  ['duplicateMedia', 'Duplicate media', 'down'],
+  ['duplicateMedia', 'Duplicate media (same file)', 'down'],
+  ['sameWorkTwice', 'Same work used twice (other file)', 'down'],
+  ['tragedyImageryMisused', 'Tragedy imagery used out of context', 'down'],
 ];
 const scripts = [...new Set(have.flatMap((l) => Object.keys(data[l])))];
 const out = [];
@@ -44,7 +46,7 @@ for (const s of scripts) {
     const rows = data[l][s]?.rows ?? [];
     out.push(`### ${s} · ${l}`, '', '| Time | Category | Concept | Pick | Source | Flags |', '|---|---|---|---|---|---|');
     for (const r of rows) {
-      const flags = [r.periodViolation && `PERIOD: ${r.periodViolation}`, r.unverifiedPerson && `UNVERIFIED: ${r.unverifiedPerson}`, r.unrelatedPerson && `UNRELATED: ${r.unrelatedPerson}`, r.recovered && 'recovered', r.verification && `✔ ${r.verification}`, r.periodNote && `⚠ ${r.periodNote}`]
+      const flags = [r.periodViolation && `PERIOD: ${r.periodViolation}`, r.unverifiedPerson && `UNVERIFIED: ${r.unverifiedPerson}`, r.unrelatedPerson && `UNRELATED: ${r.unrelatedPerson}`, r.sensitive && `TRAGEDY: ${r.sensitive}`, r.recovered && 'recovered', r.verification && `✔ ${r.verification}`, r.periodNote && `⚠ ${r.periodNote}`]
         .filter(Boolean)
         .join('; ');
       const pick = r.kind === 'media' ? (r.title ?? '').slice(0, 70) : r.kind;

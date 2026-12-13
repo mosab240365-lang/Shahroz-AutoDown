@@ -92,7 +92,7 @@ export async function recoverSegment(input: RecoveryInput, deps: ResearchDeps, s
       continue;
     }
     const concept = articleConcept(e, plan);
-    const sc = { context, settings, segmentDuration: input.segmentDuration, recent: state.recent, usedIds: state.usedIds, entities: deps.entities, prefs: deps.prefs, recentCats: state.recentCats, excludeIds: deps.excludeIds };
+    const sc = { context, settings, segmentDuration: input.segmentDuration, recent: state.recent, usedIds: state.usedIds, entities: deps.entities, prefs: deps.prefs, recentCats: state.recentCats, excludeIds: deps.excludeIds, narration: plan.contextText };
     for (const c of cands) {
       if (state.usedIds.has(c.id) || (c.mediaUrl && state.usedUrls.has(normalizeMediaUrl(c.mediaUrl)))) continue;
       const scored = scoreCandidate(c, concept, sc);

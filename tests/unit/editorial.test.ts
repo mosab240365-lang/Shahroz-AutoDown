@@ -269,3 +269,31 @@ describe('period accuracy in both directions', () => {
     expect(periodCheck(cand({ title: 'New York skyline', year: 1998 }), loc, { year: 2001, from: 2001, to: 2001, source: 'inherited' })).toEqual({ factor: 1 });
   });
 });
+
+describe('second round of live-evaluation regressions', () => {
+  const known = new Set(['washington', 'roebling', 'john', 'columbia']);
+  const person = (name: string, extra: Partial<Entity> = {}): Entity => ({ key: name.toLowerCase(), name, kind: 'person', mentions: 2, firstSegment: 0, segments: [], aliases: [], ...extra });
+  const portraitOf = (name: string) => concept({ type: 'portrait', subject: name, subjectKey: name.toLowerCase(), entities: [name.toLowerCase()] });
+  const rejected = (title: string, name: string, ent: Partial<Entity> = {}) => 'reject' in verifyPerson(cand({ title }), portraitOf(name), person(name, ent), known);
+  it('rejects namesakes, companies and single names', () => {
+    expect(rejected('Washington A. Roebling II at wheel of Roebling Planche Racer', 'Washington Roebling', { aliases: ['Washington A. Roebling'] })).toBe(true);
+    expect(rejected('Abandoned John A Roebling Steel and Wire Plant', 'John A. Roebling')).toBe(true);
+    expect(rejected('Columbia community receives $100,000 from Walmart', 'Columbia')).toBe(true);
+  });
+  it('never uses tragedy imagery as generic B-roll', async () => {
+    const { sensitiveCheck } = await import('../../src/shared/rank/checks');
+    const loc = concept({ type: 'location', subject: 'New York' });
+    expect('reject' in sensitiveCheck(cand({ title: 'September 14 2001', description: 'Ground Zero rescue workers' }), loc, 'They named Omar Portee as the alleged leader')).toBe(true);
+    expect(sensitiveCheck(cand({ title: 'Ground Zero, September 2001' }), loc, 'After the attacks, Ground Zero smouldered for weeks')).toEqual({ factor: 1 });
+  });
+  it('rejects named strangers and verdicts in crime stories', () => {
+    const ctxCrime = { ...ctx1880, niche: 'true_crime' as const };
+    const c2 = concept({ type: 'contextual', subject: 'Racketeering' });
+    expect('reject' in unrelatedPersonCheck(cand({ title: 'Verdict - all guilty except Ronald Betso, 11:00 am, August 4, 1988' }), c2, ctxCrime)).toBe(true);
+  });
+  it('reads "Washington, D.C." as one place', async () => {
+    const { context } = await plan('Test', '(0:00) He studied law at Howard University in Washington, D.C. for three years.');
+    expect(context.entities.some((e) => e.name === 'Washington, D.C.' && e.kind === 'place')).toBe(true);
+    expect(context.entities.some((e) => e.name === 'D.C')).toBe(false);
+  });
+});

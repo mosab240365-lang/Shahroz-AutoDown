@@ -2,7 +2,7 @@ import type { Candidate, Entity, GlobalContext, ScoreWeights, Settings, UserPref
 import { containsPhrase, contentTerms, mentionsAsEntity, normalizeKey, stem as stemTerm, uniq } from '../nlp/text';
 import { nicheProfile } from '../nlp/niche';
 import { isEligible } from '../providers/rights';
-import { geoKm, locationCheck, periodCheck, unrelatedPersonCheck, unusableCheck, verifyPerson, type CheckResult } from './checks';
+import { geoKm, locationCheck, periodCheck, sensitiveCheck, unrelatedPersonCheck, unusableCheck, verifyPerson, type CheckResult } from './checks';
 import { isRejectedAsset, isSourceRejected, prefMultiplier } from '../prefs';
 import { periodStart, pickCategories } from '../nlp/story';
 
@@ -34,6 +34,8 @@ export interface ScoreContext {
   recentCats?: VisualCategory[][];
   /** Candidates the user rejected for this timestamp. */
   excludeIds?: Set<string>;
+  /** The timestamp's narration (complete sentences), for checks that depend on what is being said. */
+  narration?: string;
 }
 
 function targetMinSide(q: Settings['imageQuality']): number {
@@ -41,7 +43,7 @@ function targetMinSide(q: Settings['imageQuality']): number {
 }
 
 export const MIN_LONG_SIDE = 800;
-const NAMED_PERSON_CRIME = /\b(fugitives?|most wanted|wanted (?:by|for|poster)|top ten|accused|defendants?|alleged(?:ly)?|charged with|convicted|sentenced|perp walk|arraign\w*)\b/i;
+const NAMED_PERSON_CRIME = /\b(fugitives?|most wanted|wanted (?:by|for|poster)|top ten|accused|defendants?|alleged(?:ly)?|charged with|convicted|sentenced|guilty|verdict|perp walk|arraign\w*)\b/i;
 const DOCUMENT_HINT = /\b(indictment|document|page \d|court records?|filing|complaint|report cover)\b/i;
 
 const KNOWN_CACHE = new WeakMap<GlobalContext, Set<string>>();
@@ -109,7 +111,7 @@ export function scoreCandidate(c: Candidate, concept: VisualConcept, sc: ScoreCo
     if (r) return reject(r);
   }
   {
-    const r = apply(periodCheck(c, concept, concept.period));
+    const r = apply(periodCheck(c, concept, concept.period)) ?? apply(sensitiveCheck(c, concept, `${sc.narration ?? ''} ${concept.subject}`));
     if (r) return reject(r);
   }
   const nearPlace = (() => {
