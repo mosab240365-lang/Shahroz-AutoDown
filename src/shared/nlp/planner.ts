@@ -96,6 +96,10 @@ function nounPhrases(text: string): string[] {
   return uniq(out);
 }
 
+/** Noun phrases about a person's role. Searching them returns photos of unrelated real people. */
+const PERSON_ROLE =
+  /\b(leaders?|members?|associates?|founders?|boss(?:es)?|bosses|men|man|woman|women|boys?|girls?|suspects?|victims?|killers?|rappers?|prosecutors?|defendants?|informants?|witness(?:es)?|brothers?|sisters?|sons?|daughters?|wife|husband|mother|father|friends?|kingpins?|soldiers?|gangsters?|teens?|youths?|people|person|individuals?|figures?|someone|anyone)$/i;
+
 function numberFacts(text: string): string[] {
   const out: string[] = [];
   for (const m of text.matchAll(/\b(\d[\d,.]*\s*(?:%|percent|million|billion|thousand)?(?:-\w+)?)\s+([a-z][a-z-]+(?:\s[a-z-]+)?)/gi)) {
@@ -426,6 +430,7 @@ export function planSegments(input: PlannerInput): SegmentPlan[] {
     // 12. Contextual noun phrases (resolved meaning, never raw fragments)
     const nps = nounPhrases(contextText).filter((np) => {
       const k = key(np);
+      if (PERSON_ROLE.test(np)) return false; // any photo would show some other, specific person
       return !context.entities.some((e) => e.key === k || k.includes(e.key)) && np.split(' ').some((w) => !VISUALLY_EMPTY.has(stem(w.toLowerCase())) && w.length > 3);
     });
     for (const np of nps.slice(0, 2)) {

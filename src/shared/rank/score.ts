@@ -40,6 +40,8 @@ function geoKm(a: { lat: number; lon: number }, b: { lat: number; lon: number })
 }
 
 export const MIN_LONG_SIDE = 800;
+const NAMED_PERSON_CRIME = /\b(fugitives?|most wanted|wanted (?:by|for|poster)|top ten|accused|defendants?|alleged(?:ly)?|charged with|convicted|sentenced|perp walk|arraign\w*)\b/i;
+const DOCUMENT_HINT = /\b(indictment|document|page \d|court records?|filing|complaint|report cover)\b/i;
 
 const KNOWN_CACHE = new WeakMap<GlobalContext, Set<string>>();
 /** Lower-case words of the script's own entities and topic (used to tell "West Coast Bloods" from "Blue Bloods"). */
@@ -95,6 +97,10 @@ export function scoreCandidate(c: Candidate, concept: VisualConcept, sc: ScoreCo
   const niche = nicheProfile(sc.context.niche);
   if (niche.avoidPeoplePhotosForContext && concept.type !== 'portrait' && PRIVATE_PERSON_CRIME.test(text)) {
     return reject('May depict private individuals in a criminal context');
+  }
+  // Images about a specific accused/wanted/convicted person must never stand in for someone else.
+  if (niche.avoidPeoplePhotosForContext && concept.type !== 'portrait' && concept.type !== 'document' && NAMED_PERSON_CRIME.test(text) && !DOCUMENT_HINT.test(text)) {
+    return reject('About a specific person accused or wanted for a crime');
   }
 
   // --- semantic relevance

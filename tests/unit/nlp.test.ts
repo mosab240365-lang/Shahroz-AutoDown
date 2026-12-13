@@ -104,6 +104,30 @@ describe('ethics filter in ranking', () => {
     const scored = scoreCandidate(c, concept, { context, settings: DEFAULT_SETTINGS, segmentDuration: 5, recent: [], usedIds: new Set(), entities: new Map(context.entities.map((e) => [e.key, e])) });
     expect(scored.rejectReason).toMatch(/private individuals/);
   });
+
+  it('never shows a different named accused person, and never searches person roles', async () => {
+    const { context, plans } = await offlinePlan(UBN_TITLE, UBN_SCRIPT);
+    for (const p of plans) for (const c of p.concepts) if (!c.graphic) expect(c.subject.toLowerCase()).not.toMatch(/alleged leader|members|associates/);
+    const contextual = plans[2].concepts.find((c) => c.type !== 'portrait') ?? plans[2].concepts[0];
+    const c: Candidate = {
+      id: 'wikimedia:fbi',
+      provider: 'wikimedia',
+      assetId: 'fbi',
+      kind: 'image',
+      title: 'Inside the FBI Podcast – Top Ten Fugitive Yulan Adonay Archa',
+      description: 'Alleged gang leader added to the Ten Most Wanted list',
+      tags: ['FBI Ten Most Wanted Fugitives'],
+      creator: 'FBI',
+      sourcePageUrl: 'https://commons.wikimedia.org/wiki/File:x.jpg',
+      thumbnailUrl: '',
+      rights: makeRights({ status: 'us_government', license: 'Public domain (US government work)', commercialUse: 'yes', modification: 'yes' }, 'FBI', 'x', 'u'),
+      credibility: 0.9,
+      query: 'alleged leader',
+      pass: 'contextual',
+    };
+    const scored = scoreCandidate(c, contextual, { context, settings: DEFAULT_SETTINGS, segmentDuration: 5, recent: [], usedIds: new Set(), entities: new Map(context.entities.map((e) => [e.key, e])) });
+    expect(scored.rejectReason).toBeTruthy();
+  });
 });
 
 describe('entity mentions', () => {
