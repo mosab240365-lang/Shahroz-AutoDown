@@ -12,6 +12,7 @@ export interface WikidataHit {
   coords?: { lat: number; lon: number };
   countryId?: string;
   year?: number;
+  deathYear?: number;
   enwiki?: string;
   confidence: number;
 }
@@ -120,6 +121,7 @@ export async function resolveEntity(name: string, hintKind: EntityKind, topicTex
       coords,
       countryId: claimIds(e, 'P17')[0],
       year: claimYear(e, ['P569', 'P571', 'P585', 'P580']),
+      deathYear: claimYear(e, ['P570']),
       enwiki: e.sitelinks?.enwiki?.title,
       confidence: Number(Math.max(0, Math.min(1, conf)).toFixed(2)),
     };

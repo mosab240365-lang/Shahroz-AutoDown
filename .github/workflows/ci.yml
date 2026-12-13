@@ -43,3 +43,32 @@ jobs:
           cache: npm
       - run: npm ci
       - run: npm run test:integration
+
+  evaluate:
+    # Live editorial evaluation on real scripts, this version vs the previous release, same yardsticks.
+    # Runs only for commits whose message contains [eval]; results are printed to the job log.
+    if: github.event_name == 'push' && contains(github.event.head_commit.message, '[eval]')
+    runs-on: ubuntu-latest
+    needs: build
+    timeout-minutes: 150
+    continue-on-error: true
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          fetch-depth: 0
+      - uses: actions/setup-node@v5
+        with:
+          node-version: 22
+          cache: npm
+      - run: npm ci
+      - name: Evaluate this version
+        run: EVAL_LABEL=new npm run eval
+        continue-on-error: true
+      - name: Evaluate the previous release (1.0.0)
+        run: |
+          git worktree add ../baseline b39f57b
+          ln -s "$PWD/node_modules" ../baseline/node_modules
+          EVAL_ROOT=../baseline EVAL_LABEL=baseline npm run eval
+        continue-on-error: true
+      - name: Report
+        run: node scripts/eval-report.mjs baseline,new

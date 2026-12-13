@@ -2,7 +2,7 @@
   "manifest_version": 3,
   "name": "Shahroz Visual Hunter",
   "short_name": "Visual Hunter",
-  "version": "1.0.0",
+  "version": "1.1.0",
   "description": "Turns a timestamped documentary script into one licensed visual per timestamp, named exactly by timestamp.",
   "minimum_chrome_version": "116",
   "permissions": ["downloads", "storage", "unlimitedStorage", "alarms", "offscreen"],

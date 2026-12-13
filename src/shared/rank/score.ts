@@ -1,7 +1,10 @@
-import type { Candidate, Entity, GlobalContext, ScoreWeights, Settings, VisualConcept } from '../types';
+import type { Candidate, Entity, GlobalContext, ScoreWeights, Settings, UserPrefs, VisualCategory, VisualConcept } from '../types';
 import { containsPhrase, contentTerms, mentionsAsEntity, normalizeKey, stem as stemTerm, uniq } from '../nlp/text';
 import { nicheProfile } from '../nlp/niche';
 import { isEligible } from '../providers/rights';
+import { geoKm, locationCheck, periodCheck, unrelatedPersonCheck, unusableCheck, verifyPerson, type CheckResult } from './checks';
+import { isRejectedAsset, isSourceRejected, prefMultiplier } from '../prefs';
+import { periodStart, pickCategories } from '../nlp/story';
 
 export const DEFAULT_WEIGHTS: ScoreWeights = {
   semantic: 0.3,
@@ -25,18 +28,16 @@ export interface ScoreContext {
   recent: Candidate[]; // previous selections, newest last
   usedIds: Set<string>;
   entities: Map<string, Entity>;
+  /** Local user preferences (favourite/rejected types and sources, rejected visuals). */
+  prefs?: UserPrefs;
+  /** Categories of the most recent picks (newest last), for variety. */
+  recentCats?: VisualCategory[][];
+  /** Candidates the user rejected for this timestamp. */
+  excludeIds?: Set<string>;
 }
 
 function targetMinSide(q: Settings['imageQuality']): number {
   return q === '4k' ? 2160 : q === 'fullhd' || q === 'best' ? 1080 : 720;
-}
-
-function geoKm(a: { lat: number; lon: number }, b: { lat: number; lon: number }) {
-  const R = 6371;
-  const dLat = ((b.lat - a.lat) * Math.PI) / 180;
-  const dLon = ((b.lon - a.lon) * Math.PI) / 180;
-  const x = Math.sin(dLat / 2) ** 2 + Math.cos((a.lat * Math.PI) / 180) * Math.cos((b.lat * Math.PI) / 180) * Math.sin(dLon / 2) ** 2;
-  return 2 * R * Math.asin(Math.sqrt(x));
 }
 
 export const MIN_LONG_SIDE = 800;
@@ -72,22 +73,49 @@ export function scoreCandidate(c: Candidate, concept: VisualConcept, sc: ScoreCo
   };
 
   if (sc.usedIds.has(c.id)) return reject('Already used for another timestamp');
+  if (sc.excludeIds?.has(c.id)) return reject('You rejected this visual for this timestamp');
+  if (isRejectedAsset(sc.prefs, c)) return reject('You rejected this visual before');
+  if (isSourceRejected(sc.prefs, c.provider)) return reject(`You turned off ${c.provider} as a source`);
+  // Editorial checks: every hard failure rejects; soft findings scale the score.
+  const factors: number[] = [];
+  const notes: string[] = [];
+  const apply = (r: CheckResult): string | undefined => {
+    if ('reject' in r) return r.reject;
+    factors.push(r.factor);
+    if (r.note) notes.push(r.note);
+    return undefined;
+  };
   if (s.visualPreference === 'images_only' && c.kind === 'video') return reject('Images only');
   if (s.visualPreference === 'videos_only' && c.kind === 'image') return reject('Videos only');
 
-  // Required terms (e.g. a person's first and last name) must be present in the metadata.
-  if (c.pass !== 'direct') {
+  const known = knownWords(sc.context);
+  // People: verify identity from the entity's Wikidata image, a full-name caption or a Commons category.
+  if (concept.type === 'portrait') {
+    const person = concept.entities.map((k) => sc.entities.get(k)).find((e) => e?.kind === 'person') ?? sc.entities.get(concept.subjectKey);
+    const v = verifyPerson(c, concept, person, known);
+    if ('reject' in v) return reject(v.reject);
+    out.verification = { level: v.level, detail: v.detail };
+    factors.push(v.factor);
+  } else if (c.pass !== 'direct') {
+    // Required terms must be present in the metadata.
     for (const t of concept.requiredTerms) {
       if (!containsPhrase(text, t)) return reject(`Metadata does not mention “${t}”`);
     }
+  }
+  for (const check of [unusableCheck, locationCheck, unrelatedPersonCheck]) {
+    const r = apply(check(c, concept, sc.context));
+    if (r) return reject(r);
+  }
+  {
+    const r = apply(periodCheck(c, concept, concept.period));
+    if (r) return reject(r);
   }
   const nearPlace = (() => {
     if (!concept.place || !c.coords) return false;
     const pe = sc.context.entities.find((e) => normalizeKey(e.name) === normalizeKey(concept.place!));
     return !!pe?.coords && geoKm(c.coords, pe.coords) < 60;
   })();
-  if (concept.requiredAny?.length && c.pass !== 'direct' && !nearPlace) {
-    const known = knownWords(sc.context);
+  if (concept.requiredAny?.length && c.pass !== 'direct' && !nearPlace && !c.origin) {
     if (!concept.requiredAny.some((t) => mentionsAsEntity(text, t, known))) return reject(`Metadata does not mention ${concept.requiredAny[0]}`);
   }
   // Tiny images (logos, icons, thumbnails) are never usable as a full-screen visual.
@@ -128,7 +156,7 @@ export function scoreCandidate(c: Candidate, concept: VisualConcept, sc: ScoreCo
   } else if (containsPhrase(text, concept.subject)) entity = 1;
 
   // --- historical accuracy
-  const targetYear = concept.year ?? (sc.context.period.from ?? undefined);
+  const targetYear = concept.year ?? periodStart(concept.period) ?? sc.context.period.from ?? undefined;
   let historical = 0.6;
   if (targetYear && c.year) {
     const d = Math.abs(c.year - targetYear);
@@ -176,6 +204,9 @@ export function scoreCandidate(c: Candidate, concept: VisualConcept, sc: ScoreCo
   if (last.some((r) => r.creator && r.creator === c.creator && normalizeKey(r.title).slice(0, 40) === titleKey)) diversity = 0.2;
   else if (last.some((r) => normalizeKey(r.title).slice(0, 25) === titleKey.slice(0, 25) && titleKey.length > 10)) diversity = 0.4;
   else if (sc.recent.slice(-1).some((r) => r.provider === c.provider && r.kind === c.kind)) diversity = 0.85;
+  // Generic stock overuse
+  const isStock = c.provider === 'pexels' || c.provider === 'pixabay';
+  if (isStock && (sc.recentCats ?? []).slice(-6).filter((r) => r.includes('stock')).length >= 2) diversity = Math.min(diversity, 0.3);
 
   // --- scene-adaptive weights
   const w = { ...s.weights };
@@ -198,6 +229,9 @@ export function scoreCandidate(c: Candidate, concept: VisualConcept, sc: ScoreCo
     if (!headHit) score *= 0.55;
   }
 
+  for (const f of factors) score *= f;
+  score *= prefMultiplier(sc.prefs, pickCategories(concept, c), c.provider);
+  if (notes.length) out.periodNote = notes.join('; ');
   out.score = Number(Math.max(0, Math.min(1, score)).toFixed(4));
   out.scoreBreakdown = Object.fromEntries(Object.entries(breakdown).map(([k, v]) => [k, Number(v.toFixed(3))]));
   out.eligible = isEligible(c.rights, s.rightsPolicy);

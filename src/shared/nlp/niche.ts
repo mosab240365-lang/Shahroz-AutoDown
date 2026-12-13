@@ -41,7 +41,7 @@ export const NICHES: NicheProfile[] = [
     id: 'history',
     label: 'History documentary',
     keywords:
-      'war wars empire emperor king queen kingdom dynasty revolution battle battles army soldiers century centuries ancient medieval colonial treaty independence president historical history civilization invasion conquest siege rebellion monarchy republic world war'.split(
+      'war wars empire emperor king queen kingdom dynasty revolution battle battles army soldiers century centuries ancient medieval colonial treaty independence president historical history civilization invasion conquest siege rebellion monarchy republic world war born died founded built engineer construction opened decision civil rights justice nominated appointed'.split(
         ' ',
       ),
     locationSuffixes: ['historical', 'old photograph'],
@@ -126,6 +126,12 @@ export function classifyNiche(title: string, script: string): { niche: NicheId; 
     let s = 0;
     for (const k of kw) s += Math.min(5, counts.get(k) ?? 0);
     for (const t of titleTokens) if (kw.has(t)) s += 4;
+    // Courts and judges appear in legal history and biographies too: true crime needs actual crime words.
+    if (n.id === 'true_crime') {
+      const core = ['gang', 'crime', 'criminal', 'murder', 'kill', 'police', 'prison', 'drug', 'robberi', 'homicid', 'mafia', 'cartel', 'mob', 'heist', 'victim', 'suspect', 'racket', 'blood', 'crip'].map(stem);
+      const coreCount = core.reduce((a, k) => a + (counts.get(k) ?? 0), 0) + titleTokens.filter((t) => core.includes(t)).length * 2;
+      if (coreCount < 2) s *= 0.3;
+    }
     const norm = s / Math.sqrt(Math.max(50, tokens.length) / 50);
     scores[n.id] = Number(norm.toFixed(2));
     if (norm > bestScore) {

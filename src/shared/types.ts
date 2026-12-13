@@ -21,6 +21,45 @@ export type VisualType =
 
 export type MediaKind = 'image' | 'video' | 'graphic';
 
+/** The editorial job a visual does in a scene (used for continuity across timestamps). */
+export type VisualRole = 'establishing' | 'person' | 'record' | 'geography' | 'event' | 'data' | 'context' | 'card';
+
+/** Coarse category used for variety control and user preferences. */
+export type VisualCategory =
+  | 'portrait'
+  | 'place'
+  | 'map'
+  | 'document'
+  | 'archival'
+  | 'event'
+  | 'graphic'
+  | 'title_card'
+  | 'contextual'
+  | 'video'
+  | 'stock';
+
+/** The historical period a timestamp is about. */
+export interface StoryPeriod {
+  year?: number;
+  from?: number;
+  to?: number;
+  /** Where the period came from: the timestamp itself, its sentence, carried forward, or the whole story. */
+  source: 'segment' | 'sentence' | 'inherited' | 'topic' | 'present' | 'none';
+  label?: string;
+}
+
+/** Where a timestamp sits in the story. */
+export interface StoryPosition {
+  sceneId: number;
+  scenePos: number;
+  sceneLength: number;
+  focus?: string; // entity key the scene is about
+  focusName?: string;
+  period: StoryPeriod;
+  place?: string; // active place (explicit or carried forward)
+  people: string[]; // people active in this timestamp (explicit or referred back to)
+}
+
 export interface ParsedSegment {
   index: number;
   /** Exact timestamp token as written, including brackets, e.g. "(0:05)". */
@@ -85,6 +124,7 @@ export interface Entity {
   year?: number; // birth/inception/point in time year for period context
   /** Confidence the Wikidata match is the right entity (0-1). */
   matchConfidence?: number;
+  deathYear?: number;
 }
 
 export interface GlobalContext {
@@ -127,6 +167,12 @@ export interface VisualConcept {
   queries: { exact: string[]; expanded: string[]; archival: string[]; contextual: string[] };
   graphic?: GraphicSpec;
   score: number;
+  /** Editorial role in the scene (establishing, person, record, geography, event...). */
+  role?: VisualRole;
+  /** Score after continuity/variety adjustments in the plan. */
+  adjusted?: number;
+  /** Historical period the visual should match. */
+  period?: StoryPeriod;
   source: 'rules' | 'ai';
 }
 
@@ -158,6 +204,7 @@ export interface SegmentPlan {
   years: number[];
   concepts: VisualConcept[]; // ranked; [0] is the chosen one after rotation
   chosen: number;
+  story?: StoryPosition;
 }
 
 // ---------------------------------------------------------------- Rights
@@ -223,6 +270,14 @@ export interface Candidate {
   eligible?: boolean;
   rejectReason?: string;
   dhash?: string;
+  /** How the identity of a pictured person was verified (portraits only). */
+  verification?: { level: 'wikidata' | 'caption' | 'category'; detail: string };
+  /** Set when a modern image is used for an earlier period (clearly labelled as modern context). */
+  periodNote?: string;
+  /** Quality-control findings (e.g. converted, upscaled thumbnail). */
+  qualityNotes?: string[];
+  /** Where the candidate came from beyond a plain search (e.g. "Wikipedia article: Brooklyn Bridge"). */
+  origin?: string;
 }
 
 export type SearchPass = 'direct' | 'exact' | 'expanded' | 'archival' | 'contextual' | 'generated';
@@ -273,6 +328,15 @@ export interface SegmentState extends ParsedSegment {
   startedAt?: number;
   finishedAt?: number;
   historicalConfidence?: 'high' | 'medium' | 'low';
+  /** The user picked or confirmed this visual: automatic retries and gap recovery leave it alone. */
+  userLocked?: boolean;
+  /** Candidates the user rejected for this timestamp. */
+  rejectedIds?: string[];
+  /** Filled by automatic gap recovery after the main pass. */
+  recovered?: boolean;
+  feedback?: 'up' | 'down';
+  /** Category of the final visual (for variety statistics). */
+  category?: VisualCategory;
 }
 
 export type ProjectStatus = 'draft' | 'running' | 'paused' | 'completed' | 'cancelled' | 'error';
@@ -292,6 +356,8 @@ export interface ProjectStats {
   currentTimestamp?: string;
   currentSubject?: string;
   avgSecondsPerSegment?: number;
+  titleCards?: number;
+  recovered?: number;
 }
 
 export interface Project {
@@ -370,6 +436,7 @@ export type EngineCommand =
   | { type: 'engine:replace'; projectId: string; segmentIndex: number; candidateId: string; secrets: SecretsPayload }
   | { type: 'engine:findAlternatives'; projectId: string; segmentIndex: number; secrets: SecretsPayload }
   | { type: 'engine:downloadSelected'; projectId: string; segmentIndexes?: number[]; secrets: SecretsPayload }
+  | { type: 'engine:researchOne'; projectId: string; segmentIndex: number; query?: string; excludeIds?: string[]; secrets: SecretsPayload }
   | { type: 'engine:exportReports'; projectId: string }
   | { type: 'engine:exportZip'; projectId: string }
   | { type: 'engine:ping' };
@@ -377,6 +444,19 @@ export type EngineCommand =
 export interface SecretsPayload {
   keys: ApiKeys;
   ai: AiSettings;
+  /** Local user preferences (not secret, but delivered with the same payload). */
+  prefs?: UserPrefs;
+}
+
+export type PrefChoice = 'favorite' | 'neutral' | 'rejected';
+
+/** Preferences learned from the user, stored locally (chrome.storage.local). */
+export interface UserPrefs {
+  types: Partial<Record<VisualCategory, PrefChoice>>;
+  sources: Record<string, PrefChoice>;
+  feedback: { types: Partial<Record<VisualCategory, { up: number; down: number }>>; sources: Record<string, { up: number; down: number }> };
+  rejectedAssets: string[];
+  favoriteAssets: string[];
 }
 
 export interface ProgressEvent {

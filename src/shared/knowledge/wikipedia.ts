@@ -58,3 +58,29 @@ export function topicFromTitle(title: string): string {
   const pick = (withBait.length ? withBait : cleaned).sort((a, b) => b.stripped.length - a.stripped.length)[0];
   return pick && pick.stripped.length >= 3 ? pick.stripped : title.trim();
 }
+
+export interface ArticleMedia {
+  file: string; // Commons/enwiki file name without "File:"
+  caption?: string;
+  lead: boolean;
+}
+
+/**
+ * Images used in a Wikipedia article, with the article's own captions. These are chosen by
+ * Wikipedia editors to illustrate the subject, which makes them strong documentary candidates.
+ * Non-free (fair use) files live only on English Wikipedia and are filtered out later because
+ * they are not found on Commons.
+ */
+export async function articleMedia(title: string): Promise<ArticleMedia[]> {
+  const url = `https://en.wikipedia.org/api/rest_v1/page/media-list/${encodeURIComponent(title.replace(/ /g, '_'))}?redirect=true`;
+  const data = await getJson(url, { ttlMs: 7 * 86400_000 });
+  const out: ArticleMedia[] = [];
+  for (const it of (data.items ?? []) as any[]) {
+    if (it.type !== 'image' || typeof it.title !== 'string') continue;
+    const file = it.title.replace(/^File:/, '');
+    if (/\.(svg|gif)$/i.test(file)) continue; // icons, flags, diagrams, animations
+    if (/(logo|icon|flag|coat[_ ]of[_ ]arms|seal|signature|symbol|map|locator|wiki|commons|question[_ ]book|edit[-_ ]clear|ambox)/i.test(file)) continue;
+    out.push({ file, caption: typeof it.caption?.text === 'string' ? it.caption.text.slice(0, 400) : undefined, lead: !!it.leadImage });
+  }
+  return out.slice(0, 25);
+}

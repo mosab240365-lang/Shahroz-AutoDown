@@ -2,6 +2,58 @@
 
 All notable changes to this project are documented here. Versions follow semantic versioning.
 
+## [1.1.0] - 2026-12-13
+
+Documentary visual intelligence: the extension now selects visuals the way an editor would.
+
+### Added
+- **Story model.** The whole script is read first and split into scenes (runs of timestamps about the
+  same subject). Each timestamp carries its historical period (years, decades such as "the late
+  seventies" or "the '90s", centuries, "today"), carried forward from earlier narration when not
+  restated, plus its active place and people.
+- **Visual continuity.** Each visual idea has an editorial role. Within a scene, timestamps move through
+  establishing shot → person → record → geography → event, as far as the narration supports it.
+  Consecutive timestamps never repeat a subject or role without a reason.
+- **Variety control.** Category quotas across the project (portraits, places, maps, documents,
+  graphics, stock, text cards) are enforced on what was actually picked, not only on the plan.
+- **Historical period accuracy.** Images dated after the narrated period are rejected for records and
+  events. For places and context they are allowed only with a visible "modern view" label in the
+  dashboard and reports. Undated stock is rejected for stories before 1950.
+- **Exact person verification.** A portrait is used only with evidence that it shows the named person:
+  the person's Wikidata image, a caption naming them in full, or a Commons category named after them.
+  Surname-only matches, relatives sharing a surname, "grave/statue/house/son of X" captions and photos
+  older than the person are rejected. Images of people not in the story are rejected everywhere.
+- **Automatic gap recovery.** After the main pass, timestamps that ended with a text card or nothing get
+  a second search: images used in the Wikipedia articles of the story's people, places and
+  organisations (with the articles' own captions), ideas from neighbouring timestamps in the same
+  scene, and period-specific views ("New York 1880s").
+- **Quality control.** Truncated files, files the browser cannot decode, blank, black or empty-page
+  frames, logos/icons/placeholders, extreme banner shapes and photos taken far from the named place
+  are rejected.
+- **Timestamp-level replacement.** Each row has **Search again…** (optionally with your own
+  description of the shot), **Reject & replace**, **Choose** from the candidates, and 👍/👎 feedback.
+  The file keeps its timestamp name; a file whose extension changes replaces the old one. Your choices
+  are locked against automatic retries and gap recovery.
+- **Learning preferences.** Favourite or avoid visual types and sources (Advanced settings → Your
+  preferences). 👍/👎 votes are learned per type and source, and rejected visuals are never picked
+  again. Preferences are stored only in this browser.
+- Reports show scene, role, story period, identity evidence, period notes, how each visual was found,
+  and which timestamps were recovered or chosen by you. The dashboard shows text cards and recovered
+  gaps as separate counts.
+- Live evaluation harness (`npm run eval`) measuring editorial quality on real scripts.
+
+### Changed
+- Entity extraction understands initials ("John A. Roebling", "P. T. Barnum"), titles ("President
+  Chester A. Arthur", "Chief Justice Earl Warren"), court cases ("Brown v. Board of Education") and
+  institution/place names ("Howard University", "Brooklyn Heights"). A bare surname is no longer
+  attached to one person when several people share it.
+- Pronouns ("he", "she") resolve to the most salient recent person, not just the last name mentioned.
+- The main topic is taken from the title's real subject ("How the Brooklyn Bridge Was Built" →
+  Brooklyn Bridge, "Apollo 11: The First Moon Landing" → Apollo 11).
+- Legal biographies are no longer classified as true crime unless the script is actually about crime.
+- Event visuals are searched as archives name them ("Apollo 11 launch 1969", "Brooklyn Bridge
+  opening 1883"). Generated data cards wait while a comparably strong real visual is untried.
+
 ## [1.0.0] - 2026-12-12
 
 ### Added

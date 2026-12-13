@@ -1,5 +1,6 @@
 import { db } from '../shared/db/idb';
 import { loadSettings } from '../shared/settings';
+import { loadPrefs } from '../shared/prefs';
 import type { SecretsPayload } from '../shared/types';
 
 const DASHBOARD = 'dashboard.html';
@@ -42,8 +43,8 @@ async function ensureOffscreen(): Promise<void> {
 }
 
 async function secrets(): Promise<SecretsPayload> {
-  const s = await loadSettings();
-  return { keys: s.keys, ai: s.ai };
+  const [s, prefs] = await Promise.all([loadSettings(), loadPrefs()]);
+  return { keys: s.keys, ai: s.ai, prefs };
 }
 
 async function toEngine(cmd: Record<string, unknown>): Promise<unknown> {

@@ -125,6 +125,41 @@ export async function commonsFileCandidate(fileName: string, targetWidth: number
   return c;
 }
 
+/**
+ * Batched imageinfo for known Commons files (e.g. images used in a Wikipedia article).
+ * Files that are not on Commons (non-free, enwiki-only) are skipped.
+ */
+export async function commonsFilesCandidates(files: { file: string; caption?: string; origin: string }[], targetWidth: number, query: string, signal?: AbortSignal): Promise<Candidate[]> {
+  const out: Candidate[] = [];
+  for (let i = 0; i < files.length; i += 20) {
+    const batch = files.slice(i, i + 20);
+    const url = `${API}?${qs({
+      action: 'query',
+      format: 'json',
+      titles: batch.map((f) => `File:${f.file}`).join('|'),
+      prop: 'imageinfo',
+      iiprop: 'url|size|mime|extmetadata',
+      iiurlwidth: targetWidth,
+      iiextmetadatafilter: 'ImageDescription|Artist|Credit|LicenseShortName|License|LicenseUrl|UsageTerms|AttributionRequired|Restrictions|DateTimeOriginal|DateTime|Categories|GPSLatitude|GPSLongitude',
+      origin: '*',
+    })}`;
+    const data = await getJson(url, { signal });
+    const norm = new Map<string, string>(((data.query?.normalized ?? []) as any[]).map((n) => [n.to, n.from]));
+    for (const p of Object.values(data.query?.pages ?? {}) as any[]) {
+      if (p.missing !== undefined || !p.imageinfo) continue;
+      const c = pageToCandidate(p, 'image', query, 'expanded');
+      if (!c) continue;
+      const requested = (norm.get(p.title) ?? p.title).replace(/^File:/, '');
+      const meta = batch.find((f) => f.file.replace(/_/g, ' ') === requested.replace(/_/g, ' ')) ?? batch.find((f) => `File:${f.file.replace(/_/g, ' ')}` === p.title);
+      if (meta?.caption) c.description = `${meta.caption} ${c.description}`.slice(0, 900);
+      c.origin = meta?.origin ?? 'Wikipedia article';
+      c.credibility = 0.92; // chosen by Wikipedia editors to illustrate the subject
+      out.push(c);
+    }
+  }
+  return out;
+}
+
 export const wikimediaProvider: MediaProvider = {
   id: 'wikimedia',
   name: 'Wikimedia Commons',

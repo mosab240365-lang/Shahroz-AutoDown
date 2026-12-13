@@ -1,11 +1,12 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import type { Project, ProgressEvent, SegmentState, Settings } from '../shared/types';
+import type { Project, ProgressEvent, SegmentState, Settings, UserPrefs } from '../shared/types';
 import { parseScript } from '../shared/parser/timestamps';
 import { detectKind, importTranscript } from '../shared/parser/fileImport';
 import { DEFAULT_SETTINGS, loadSettings, saveSettings, withoutSecrets } from '../shared/settings';
 import { db } from '../shared/db/idb';
 import { safeName } from '../shared/media/verify';
 import { emptyStats } from '../shared/stats';
+import { emptyPrefs, loadPrefs, savePrefs } from '../shared/prefs';
 import { engine, fmtBytes, fmtDuration, loadProject, showInFolder } from './api';
 import { SettingsPanel } from './components/SettingsPanel';
 import { Timeline } from './components/Timeline';
@@ -18,6 +19,7 @@ function uniqueFolder(base: string, existing: Project[]): string {
 
 export function App() {
   const [settings, setSettings] = useState<Settings>(DEFAULT_SETTINGS);
+  const [prefs, setPrefs] = useState<UserPrefs>(emptyPrefs());
   const [title, setTitle] = useState('');
   const [script, setScript] = useState('');
   const [importNote, setImportNote] = useState<string>();
@@ -35,6 +37,7 @@ export function App() {
 
   useEffect(() => {
     loadSettings().then(setSettings);
+    loadPrefs().then(setPrefs);
     db.listProjects().then((ps) => {
       const sorted = ps.sort((a, b) => b.createdAt.localeCompare(a.createdAt));
       setProjects(sorted);
@@ -96,6 +99,11 @@ export function App() {
       if (timer) clearTimeout(timer);
     };
   }, [activeId, refresh]);
+
+  const updatePrefs = async (p: UserPrefs) => {
+    setPrefs(p);
+    await savePrefs(p);
+  };
 
   const updateSettings = (s: Settings) => {
     setSettings(s);
@@ -244,7 +252,7 @@ export function App() {
             {parsed.warnings.length > 12 && <li>…and {parsed.warnings.length - 12} more</li>}
           </ul>
         )}
-        <SettingsPanel settings={settings} onChange={updateSettings} />
+        <SettingsPanel settings={settings} onChange={updateSettings} prefs={prefs} onPrefs={updatePrefs} />
         <button className="primary" disabled={!!busy || running} onClick={() => void start()}>
           {busy === 'start' ? 'Starting…' : 'FIND & DOWNLOAD VISUALS'}
         </button>
@@ -334,6 +342,14 @@ export function App() {
               <span>images / videos / maps / charts</span>
             </div>
             <div>
+              <b>{st.titleCards ?? 0}</b>
+              <span>text cards (no licensed match)</span>
+            </div>
+            <div>
+              <b>{st.recovered ?? 0}</b>
+              <span>gaps recovered automatically</span>
+            </div>
+            <div>
               <b>{fmtBytes(st.bytes)}</b>
               <span>storage</span>
             </div>
@@ -386,6 +402,16 @@ export function App() {
             await engine({ type: 'engine:replace', projectId: project.id, segmentIndex: i, candidateId: cid });
             await refresh(project.id);
           }}
+          prefs={prefs}
+          onPrefs={updatePrefs}
+          onResearchOne={async (i, query, excludeIds) => {
+            try {
+              await engine({ type: 'engine:researchOne', projectId: project.id, segmentIndex: i, query, excludeIds });
+            } finally {
+              await refresh(project.id);
+            }
+          }}
+          onSegmentChanged={(seg) => setSegments((cur) => cur.map((x) => (x.index === seg.index ? seg : x)))}
         />
       )}
 

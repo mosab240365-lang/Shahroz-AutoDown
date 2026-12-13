@@ -1,5 +1,5 @@
 import { downloadZip } from 'client-zip';
-import type { Candidate, DownloadRecord, GraphicSpec, Project, SecretsPayload, SegmentState, Settings } from '../shared/types';
+import type { Candidate, DownloadRecord, GraphicSpec, Project, SecretsPayload, SegmentState, Settings, VisualConcept } from '../shared/types';
 import { db, IdbCache } from '../shared/db/idb';
 import { setHttpCache, httpFetch } from '../shared/http';
 import { buildGlobalContext } from '../shared/nlp/context';
@@ -7,12 +7,15 @@ import { planSegments } from '../shared/nlp/planner';
 import { buildStream } from '../shared/nlp/entities';
 import { resolveEntity } from '../shared/knowledge/wikidata';
 import { wikipediaSummary } from '../shared/knowledge/wikipedia';
-import { researchSegment, type ResearchState } from '../shared/engine/research';
+import { recordPick, researchSegment, type ResearchDeps, type ResearchState } from '../shared/engine/research';
+import { needsRecovery, recoverSegment } from '../shared/engine/recovery';
+import { conceptCategory, pickCategories, roleOf } from '../shared/nlp/story';
+import { contentTerms, normalizeKey, uniq } from '../shared/nlp/text';
 import { PROVIDERS, providerById } from '../shared/providers/registry';
 import { depthProfile, targetWidth } from '../shared/settings';
 import { filenameFor } from '../shared/parser/timestamps';
 import { normalizeMediaUrl, hamming, nearDuplicateThreshold, sha256Hex } from '../shared/dedupe/hash';
-import { dhashOfBlob, ensureEditorFriendlyImage } from '../shared/media/convert';
+import { analyzeImage, dhashOfBlob, ensureEditorFriendlyImage } from '../shared/media/convert';
 import { ROOT_FOLDER, sniffFormat } from '../shared/media/verify';
 import { graphicSize, renderGraphic } from '../shared/graphics/render';
 import { allReports } from '../shared/reports/reports';
@@ -148,6 +151,9 @@ async function downloadCandidate(
     const raw = await fetchLimited(resolved.url, 60e6, signal, 90_000);
     const img = await ensureEditorFriendlyImage(raw);
     if (img.width && img.height && Math.max(img.width, img.height) < MIN_LONG_SIDE && c.pass !== 'direct') throw new Error(`Resolution too low (${img.width}×${img.height})`);
+    const role = seg.concept ? roleOf(seg.concept) : 'context';
+    const qa = await analyzeImage(img.blob, img.format.ext, role === 'record' || role === 'geography');
+    if (!qa.ok) throw new Error(`Quality control: ${qa.reason}`);
     const bytes = new Uint8Array(await img.blob.arrayBuffer());
     const sha = await sha256Hex(bytes);
     if (fp.sha.has(sha)) throw new DuplicateError('Identical file already used (SHA-256)');
@@ -306,7 +312,7 @@ async function prepare(project: Project, segs: SegmentState[], signal: AbortSign
 }
 
 function researchStateFrom(segs: SegmentState[], project: Project): { rs: ResearchState; fp: Fingerprints } {
-  const rs: ResearchState = { recent: [], usedIds: new Set(), usedUrls: new Set(), duplicatesRejected: project.stats.duplicatesRejected ?? 0, recentGraphics: [] };
+  const rs: ResearchState = { recent: [], usedIds: new Set(), usedUrls: new Set(), duplicatesRejected: project.stats.duplicatesRejected ?? 0, recentGraphics: [], recentCats: [] };
   const fp: Fingerprints = { sha: new Set(), dhashes: [] };
   for (const s of segs) {
     if (s.selected) {
@@ -314,6 +320,7 @@ function researchStateFrom(segs: SegmentState[], project: Project): { rs: Resear
       rs.usedIds.add(s.selected.id);
       if (s.selected.mediaUrl) rs.usedUrls.add(normalizeMediaUrl(s.selected.mediaUrl));
       if (s.concept?.graphic) rs.recentGraphics!.push(s.concept.subjectKey);
+      if (s.concept) rs.recentCats!.push(pickCategories(s.concept.graphic?.kind === 'title_card' ? { type: 'title_card' } : s.concept, s.selected));
     }
     for (const d of [s.download, ...s.alternatives]) {
       if (!d) continue;
@@ -325,7 +332,26 @@ function researchStateFrom(segs: SegmentState[], project: Project): { rs: Resear
   return { rs, fp };
 }
 
-async function useGraphic(project: Project, seg: SegmentState, base: string, graphic: GraphicSpec) {
+function depsFor(project: Project, signal: AbortSignal | undefined, seg?: SegmentState, extra: Partial<ResearchDeps> = {}): ResearchDeps {
+  return {
+    providers: PROVIDERS,
+    pctx: { keys: secrets.keys, niche: project.context!.niche },
+    settings: project.settings,
+    context: project.context!,
+    entities: new Map(project.context!.entities.map((e) => [e.key, e])),
+    signal,
+    prefs: secrets.prefs,
+    excludeIds: new Set(seg?.rejectedIds ?? []),
+    log: (level, msg) => void log(project, level, `${seg?.timestamp ?? ''}: ${msg}`),
+    onSubject: (subj) => {
+      project.stats.currentSubject = subj;
+      void broadcast(project, seg?.index);
+    },
+    ...extra,
+  };
+}
+
+async function useGraphic(project: Project, seg: SegmentState, base: string, graphic: GraphicSpec, rs?: ResearchState) {
   seg.concept = { ...seg.concept!, graphic };
   const { blob, sources } = await renderGraphicBlob(project, seg);
   const cand = graphicCandidate(project, seg, sources);
@@ -335,10 +361,13 @@ async function useGraphic(project: Project, seg: SegmentState, base: string, gra
   await db.putBlob(`${project.id}/${seg.index}`, blob, { name: `${base}.png` });
   if (project.settings.downloadMode !== 'automatic') {
     seg.status = 'awaiting_download';
+    finishGraphic(seg, rs);
     return;
   }
   const folder = `${ROOT_FOLDER}/${project.folderName}`;
+  const old = seg.download;
   const saved = await saveBlob(blob, `${folder}/${base}.png`);
+  if (old?.downloadId && old.savedName !== `${base}.png`) await sw({ type: 'sw:removeFile', id: old.downloadId });
   seg.download = {
     downloadId: saved.id,
     filename: `${folder}/${base}.png`,
@@ -354,6 +383,13 @@ async function useGraphic(project: Project, seg: SegmentState, base: string, gra
   seg.status = 'done';
   seg.historicalConfidence = undefined; // generated from narration/verified data, not a historical photo
   project.firstDownloadId ??= saved.id;
+  finishGraphic(seg, rs);
+}
+
+function finishGraphic(seg: SegmentState, rs?: ResearchState) {
+  const concept = seg.concept!.graphic?.kind === 'title_card' ? { ...seg.concept!, type: 'title_card' as const } : seg.concept!;
+  seg.category = conceptCategory(concept);
+  if (rs) recordPick(rs, concept);
 }
 
 async function processSegment(project: Project, segs: SegmentState[], seg: SegmentState, rs: ResearchState, fp: Fingerprints, run: Run) {
@@ -367,25 +403,7 @@ async function processSegment(project: Project, segs: SegmentState[], seg: Segme
   await db.putSegment(seg);
   await broadcast(project, seg.index);
 
-  const entities = new Map(project.context!.entities.map((e) => [e.key, e]));
-  const result = await researchSegment(
-    seg.plan!,
-    seg.duration,
-    {
-      providers: PROVIDERS,
-      pctx: { keys: secrets.keys, niche: project.context!.niche },
-      settings: s,
-      context: project.context!,
-      entities,
-      signal,
-      log: (level, msg) => void log(project, level, `${seg.timestamp}: ${msg}`),
-      onSubject: (subj) => {
-        project.stats.currentSubject = subj;
-        void broadcast(project, seg.index);
-      },
-    },
-    rs,
-  );
+  const result = await researchSegment(seg.plan!, seg.duration, depsFor(project, signal, seg), rs);
   seg.passesRun = result.passesRun;
   seg.concept = result.concept ?? seg.concept;
   seg.candidates = result.ranked.map(stripCandidate);
@@ -393,59 +411,30 @@ async function processSegment(project: Project, segs: SegmentState[], seg: Segme
   const base = filenameFor(seg, s.filenameMode, segs);
 
   if (result.graphic && seg.concept) {
-    await useGraphic(project, seg, base, result.graphic);
+    await useGraphic(project, seg, base, result.graphic, rs);
     return;
   }
 
   if (!result.ranked.length) {
     seg.status = 'missing';
     seg.missingReason = result.missingReason;
+    recordPick(rs, seg.concept);
     return;
   }
 
-  // Try candidates in rank order until one downloads cleanly and is not a duplicate.
-  let attempts = 0;
-  for (const c of result.ranked) {
-    if (signal.aborted || attempts >= 5 || (attempts >= 2 && Date.now() - (seg.startedAt ?? Date.now()) > 240_000)) break;
-    attempts++;
-    if (s.downloadMode !== 'automatic') {
-      const th = c.thumbnailUrl ? await thumbDhash(c.thumbnailUrl, signal) : undefined;
-      if (th && fp.dhashes.some((h) => hamming(h, th) <= nearDuplicateThreshold(s.duplicateProtection))) {
-        rs.duplicatesRejected++;
-        continue;
-      }
-      if (th) fp.dhashes.push(th);
-      select(seg, c, rs);
-      seg.status = 'awaiting_download';
-      return;
-    }
-    try {
-      seg.status = 'downloading';
-      await db.putSegment(seg);
-      await broadcast(project, seg.index);
-      const rec = await downloadCandidate(project, seg, c, base, '', fp, signal);
-      select(seg, c, rs);
-      seg.download = rec;
-      seg.status = 'done';
-      project.firstDownloadId ??= rec.downloadId;
-      seg.historicalConfidence = historicalConfidence(c, seg);
-      break;
-    } catch (e) {
-      if (e instanceof StorageLimitError) throw e;
-      if (e instanceof DuplicateError) rs.duplicatesRejected++;
-      await log(project, 'warn', `${seg.timestamp}: skipped “${c.title.slice(0, 60)}” — ${(e as Error).message}`);
-    }
-  }
-  if (!seg.download) {
+  const ok = await tryDownload(project, seg, result.ranked, base, fp, rs, signal);
+  if (ok === 'preview') return;
+  if (!ok) {
     // Every candidate failed verification or was a duplicate: fall back to a text card made only from the narration.
     if (s.generateGraphics && s.visualPreference !== 'videos_only' && seg.concept && seg.plan) {
       const quote = seg.plan.contextText.replace(/\s+/g, ' ').trim();
-      await useGraphic(project, seg, base, { kind: 'title_card', heading: project.context!.mainTopic, subject: seg.concept.subject, quote: quote.length > 190 ? `${quote.slice(0, 189)}…` : quote });
       seg.concept = { ...seg.concept, type: 'title_card', rationale: 'Licensed candidates were duplicates or failed verification; generated a text card from the narration.' };
+      await useGraphic(project, seg, base, { kind: 'title_card', heading: project.context!.mainTopic, subject: seg.concept.subject, quote: quote.length > 190 ? `${quote.slice(0, 189)}…` : quote }, rs);
       return;
     }
     seg.status = 'missing';
     seg.missingReason = 'Candidates found but none could be downloaded and verified';
+    recordPick(rs, seg.concept);
     return;
   }
 
@@ -466,6 +455,52 @@ async function processSegment(project: Project, segs: SegmentState[], seg: Segme
   }
 }
 
+/**
+ * Downloads the best candidate that passes verification, quality control and duplicate checks.
+ * Keeps the timestamp's filename; removes the previous file when its extension differs.
+ */
+async function tryDownload(project: Project, seg: SegmentState, ranked: Candidate[], base: string, fp: Fingerprints, rs: ResearchState, signal: AbortSignal): Promise<boolean | 'preview'> {
+  const s = project.settings;
+  const started = Date.now();
+  let attempts = 0;
+  for (const c of ranked) {
+    if (signal.aborted || attempts >= 6 || (attempts >= 2 && Date.now() - started > 240_000)) break;
+    attempts++;
+    if (s.downloadMode !== 'automatic') {
+      const th = c.thumbnailUrl ? await thumbDhash(c.thumbnailUrl, signal) : undefined;
+      if (th && fp.dhashes.some((h) => hamming(h, th) <= nearDuplicateThreshold(s.duplicateProtection))) {
+        rs.duplicatesRejected++;
+        continue;
+      }
+      if (th) fp.dhashes.push(th);
+      select(seg, c, rs);
+      seg.status = 'awaiting_download';
+      return 'preview';
+    }
+    try {
+      seg.status = 'downloading';
+      await db.putSegment(seg);
+      await broadcast(project, seg.index);
+      const old = seg.download;
+      const rec = await downloadCandidate(project, seg, c, base, '', fp, signal);
+      if (old?.downloadId && old.savedName !== rec.savedName) await sw({ type: 'sw:removeFile', id: old.downloadId });
+      select(seg, c, rs);
+      seg.download = rec;
+      seg.status = 'done';
+      seg.missingReason = undefined;
+      seg.error = undefined;
+      project.firstDownloadId ??= rec.downloadId;
+      seg.historicalConfidence = historicalConfidence(c, seg);
+      return true;
+    } catch (e) {
+      if (e instanceof StorageLimitError) throw e;
+      if (e instanceof DuplicateError) rs.duplicatesRejected++;
+      await log(project, 'warn', `${seg.timestamp}: skipped “${c.title.slice(0, 60)}” — ${(e as Error).message}`);
+    }
+  }
+  return false;
+}
+
 function historicalConfidence(c: Candidate, seg: SegmentState): 'high' | 'medium' | 'low' {
   const b = c.scoreBreakdown ?? {};
   if ((b.entity ?? 0) >= 0.99 && (b.historical ?? 0) >= 0.8) return 'high';
@@ -480,9 +515,8 @@ function stripCandidate(c: Candidate): Candidate {
 function select(seg: SegmentState, c: Candidate, rs: ResearchState) {
   seg.selected = stripCandidate(c);
   seg.selectedId = c.id;
-  rs.recent.push(c);
-  rs.usedIds.add(c.id);
-  if (c.mediaUrl) rs.usedUrls.add(normalizeMediaUrl(c.mediaUrl));
+  seg.category = seg.concept ? pickCategories(seg.concept, c)[0] : undefined;
+  recordPick(rs, seg.concept, c);
 }
 
 async function writeReports(project: Project, segs: SegmentState[]) {
@@ -532,6 +566,28 @@ async function runProject(projectId: string) {
       await broadcast(project, seg.index);
     }
 
+    // Automatic gap recovery for timestamps that ended with a text card or nothing.
+    if (!run.cancel && !run.pause) {
+      const gaps = segs.filter(needsRecovery);
+      if (gaps.length) await log(project, 'info', `Gap recovery: retrying ${gaps.length} timestamp(s) with broader and contextual searches`);
+      for (const seg of gaps) {
+        if (run.pause || run.cancel) break;
+        try {
+          await recoverOne(project, segs, seg, rs, fp, run.abort.signal);
+        } catch (e) {
+          if (e instanceof StorageLimitError) {
+            run.pause = true;
+            break;
+          }
+          await log(project, 'warn', `${seg.timestamp}: gap recovery failed — ${String((e as Error)?.message ?? e)}`);
+        }
+        project.stats = computeStats(segs, { ...project.stats, duplicatesRejected: rs.duplicatesRejected });
+        await db.putSegment(seg);
+        await db.putProject(project);
+        await broadcast(project, seg.index);
+      }
+    }
+
     if (run.cancel) project.status = 'cancelled';
     else if (run.pause) project.status = 'paused';
     else {
@@ -555,6 +611,95 @@ async function runProject(projectId: string) {
   }
 }
 
+async function recoverOne(project: Project, segs: SegmentState[], seg: SegmentState, rs: ResearchState, fp: Fingerprints, signal: AbortSignal): Promise<boolean> {
+  if (!seg.plan) return false;
+  const prevStatus = seg.status;
+  project.stats.currentTimestamp = seg.timestamp;
+  project.stats.currentSubject = 'Gap recovery';
+  await broadcast(project, seg.index);
+  const r = await recoverSegment({ plan: seg.plan, segmentDuration: seg.duration, plans: segs.map((x) => x.plan!).filter(Boolean) }, depsFor(project, signal, seg), rs);
+  if (!r || !r.ranked.length) {
+    seg.status = prevStatus;
+    return false;
+  }
+  const prevConcept = seg.concept;
+  seg.concept = r.concept ?? seg.concept;
+  const base = filenameFor(seg, project.settings.filenameMode, segs);
+  const ok = await tryDownload(project, seg, r.ranked, base, fp, rs, signal);
+  if (!ok) {
+    seg.concept = prevConcept;
+    seg.status = prevStatus;
+    return false;
+  }
+  seg.recovered = true;
+  seg.candidates = r.ranked.map(stripCandidate);
+  seg.passesRun = [...seg.passesRun, ...r.passesRun];
+  await log(project, 'info', `${seg.timestamp}: gap recovered with “${seg.selected?.title.slice(0, 60)}”${seg.selected?.origin ? ` (${seg.selected.origin})` : ''}`);
+  return true;
+}
+
+/** Re-research one timestamp (optionally with the user's own description) and replace its visual in place. */
+async function researchOne(projectId: string, index: number, query?: string, excludeIds: string[] = []) {
+  const project = (await db.getProject(projectId))!;
+  const segs = await db.getSegments(projectId);
+  const seg = segs[index];
+  if (!seg.plan) throw new Error('This timestamp has not been planned yet');
+  seg.rejectedIds = uniq([...(seg.rejectedIds ?? []), ...excludeIds]);
+  const exclude = new Set([...seg.rejectedIds, ...(seg.selectedId ? [seg.selectedId] : [])]);
+  const { rs, fp } = researchStateFrom(
+    segs.filter((x) => x.index !== index),
+    project,
+  );
+  const ctrl = new AbortController();
+  let concepts = seg.plan.concepts.filter((c) => !c.graphic);
+  const q = query?.trim();
+  if (q) {
+    const person = project.context!.entities.find((e) => e.kind === 'person' && normalizeKey(e.name) === normalizeKey(q));
+    const custom: VisualConcept = {
+      type: person ? 'portrait' : seg.concept && !seg.concept.graphic && seg.concept.type !== 'portrait' ? seg.concept.type : 'contextual',
+      subject: q,
+      subjectKey: normalizeKey(q),
+      rationale: `Your description: “${q}”.`,
+      entities: person ? [person.key] : [],
+      requiredTerms: [],
+      terms: contentTerms(q),
+      period: seg.plan.story?.period,
+      queries: { exact: [q], expanded: seg.plan.story?.place ? [`${q} ${seg.plan.story.place}`] : [], archival: [q], contextual: [q] },
+      score: 2,
+      source: 'rules',
+    };
+    concepts = [custom, ...concepts];
+  }
+  project.stats.currentTimestamp = seg.timestamp;
+  const deps = depsFor(project, ctrl.signal, seg, { excludeIds: exclude, settings: { ...project.settings, searchDepth: project.settings.searchDepth === 'fast' ? 'balanced' : 'deep', generateGraphics: false } });
+  const r = await researchSegment({ ...seg.plan, concepts: q ? concepts.slice(0, 1).concat(concepts.slice(1, 3)) : concepts }, seg.duration, deps, { ...rs, recentGraphics: [] });
+  let ranked = r.ranked;
+  let concept = r.concept;
+  if (!ranked.length && !q) {
+    const rec = await recoverSegment({ plan: seg.plan, segmentDuration: seg.duration, plans: segs.map((x) => x.plan!).filter(Boolean) }, deps, rs);
+    if (rec) {
+      ranked = rec.ranked;
+      concept = rec.concept;
+    }
+  }
+  if (!ranked.length) throw new Error(q ? `No eligible visual found for “${q}”. Your current visual was kept.` : 'No other eligible visual found. Your current visual was kept.');
+  const prevConcept = seg.concept;
+  seg.concept = concept ?? seg.concept;
+  const base = filenameFor(seg, project.settings.filenameMode, segs);
+  const ok = await tryDownload(project, seg, ranked, base, fp, rs, ctrl.signal);
+  if (!ok) {
+    seg.concept = prevConcept;
+    await db.putSegment(seg);
+    throw new Error('Candidates were found but none passed download verification. Your current visual was kept.');
+  }
+  seg.userLocked = true;
+  seg.candidates = ranked.slice(0, 24).map(stripCandidate);
+  project.stats = computeStats(segs, project.stats);
+  await db.putSegment(seg);
+  await db.putProject(project);
+  await broadcast(project, index);
+}
+
 // ------------------------------------------------------------------ commands
 
 async function replaceVisual(projectId: string, index: number, candidateId: string) {
@@ -574,6 +719,7 @@ async function replaceVisual(projectId: string, index: number, candidateId: stri
   select(seg, c, rs);
   seg.download = rec;
   seg.status = 'done';
+  seg.userLocked = true;
   seg.reuseNote = undefined;
   seg.missingReason = undefined;
   project.stats = computeStats(segs, project.stats);
@@ -597,7 +743,7 @@ async function findAlternatives(projectId: string, index: number) {
   const all: Candidate[] = [];
   const review: Candidate[] = [];
   for (const concept of seg.plan!.concepts.filter((c) => !c.graphic).slice(0, 5)) {
-    const r = await researchSegment({ ...seg.plan!, concepts: [concept] }, seg.duration, { providers: PROVIDERS, pctx: { keys: secrets.keys, niche: project.context!.niche }, settings, context: project.context!, entities }, { ...rs, recentGraphics: [] });
+    const r = await researchSegment({ ...seg.plan!, concepts: [concept] }, seg.duration, depsFor(project, undefined, seg, { settings, entities, excludeIds: new Set(seg.rejectedIds ?? []) }), { ...rs, recentGraphics: [] });
     for (const c of r.ranked) if (!all.some((x) => x.id === c.id)) all.push(c);
     for (const c of r.review) if (!review.some((x) => x.id === c.id)) review.push(c);
   }
@@ -717,7 +863,7 @@ async function handle(msg: any): Promise<unknown> {
       const segs = await db.getSegments(msg.projectId);
       const order: Settings['searchDepth'][] = ['fast', 'balanced', 'deep', 'maximum'];
       project.settings.searchDepth = order[Math.min(3, order.indexOf(project.settings.searchDepth) + 1)];
-      for (const s of segs) if (s.status === 'missing' || s.status === 'error') Object.assign(s, { status: 'pending', error: undefined, missingReason: undefined });
+      for (const s of segs) if (needsRecovery(s)) Object.assign(s, { status: 'pending', error: undefined, missingReason: undefined });
       await db.putSegments(segs);
       await db.putProject(project);
       void runProject(msg.projectId);
@@ -725,6 +871,9 @@ async function handle(msg: any): Promise<unknown> {
     }
     case 'engine:replace':
       await replaceVisual(msg.projectId, msg.segmentIndex, msg.candidateId);
+      return { ok: true };
+    case 'engine:researchOne':
+      await researchOne(msg.projectId, msg.segmentIndex, msg.query, msg.excludeIds);
       return { ok: true };
     case 'engine:findAlternatives':
       await findAlternatives(msg.projectId, msg.segmentIndex);

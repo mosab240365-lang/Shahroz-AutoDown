@@ -28,8 +28,8 @@ export async function buildGlobalContext(
   const stream = buildStream(parse.segments);
   const fullText = `${parse.preamble} ${stream.text}`;
   const { niche, scores } = classifyNiche(title, fullText);
-  const mainTopic = topicFromTitle(title);
   const entities = extractEntities(stream, title);
+  const mainTopic = refineTopic(title, topicFromTitle(title), entities, `${parse.preamble} ${stream.text}`);
 
   // Ensure the title topic exists as an entity (it often names the main subject).
   const topicKey = normalizeKey(mainTopic);
@@ -117,7 +117,55 @@ function applyHit(e: Entity, hit: WikidataHit) {
   e.coords = hit.coords ?? e.coords;
   e.countryId = hit.countryId;
   e.year = hit.year;
+  e.deathYear = hit.deathYear;
   e.matchConfidence = hit.confidence;
   const extra = [hit.label, ...hit.aliases].filter((a) => a && normalizeKey(a) !== e.key && a.length < 60);
   e.aliases = Array.from(new Set([...e.aliases, ...extra])).slice(0, 6);
+}
+
+const DESCRIPTIVE_START = /^(the|a|an|how|why|what|when|where|who|inside|untold|true|real|rise|fall|story|history)\b/i;
+
+/**
+ * Picks the real subject of a title. "How the Brooklyn Bridge Was Built" → "Brooklyn Bridge",
+ * "Thurgood Marshall: The Lawyer Who Changed America" → "Thurgood Marshall",
+ * "Apollo 11: The First Moon Landing" → "Apollo 11". Candidates are the title's parts and the
+ * script's entities named in the title; the one the narration talks about (and the most specific) wins.
+ */
+export function refineTopic(title: string, fallback: string, entities: Entity[], script: string): string {
+  const parts = title
+    .split(/\s[|–—-]\s|:\s+/)
+    .map((p) => p.trim())
+    .filter(Boolean);
+  const cands = new Set<string>([fallback, ...parts.map((p) => topicFromTitle(p))]);
+  const tk = ` ${normalizeKey(title)} `;
+  for (const e of entities) if (e.key.length > 2 && tk.includes(` ${e.key} `) && e.kind !== 'date') cands.add(e.name);
+  const lower = ` ${normalizeKey(script)} `;
+  const count = (c: string) => {
+    const k = normalizeKey(c);
+    if (!k) return 0;
+    let n = 0;
+    let i = lower.indexOf(` ${k} `);
+    while (i >= 0) {
+      n++;
+      i = lower.indexOf(` ${k} `, i + 1);
+    }
+    return n;
+  };
+  const isName = (c: string) => !DESCRIPTIVE_START.test(c) && c.split(/\s+/).length <= 4 && c.split(/\s+/).every((w) => /^[\p{Lu}\d]/u.test(w));
+  // "X: Y" titles usually put the subject first and a descriptive subtitle second.
+  const head = parts.length > 1 ? parts[0] : undefined;
+  let best = fallback;
+  let bestScore = -1;
+  for (const c of cands) {
+    const words = c.split(/\s+/).filter(Boolean).length;
+    if (!words || words > 6) continue;
+    const n = count(c);
+    const headBonus = head && c === head && isName(c) && (words > 1 || /\d/.test(c)) ? 3 : 0;
+    const score = (n > 0 ? words * 2 + Math.min(n, 5) * 0.1 : 0) + (isName(c) ? 1 : 0) + headBonus;
+    if (score > bestScore) {
+      best = c;
+      bestScore = score;
+    }
+  }
+  return best.replace(/^the\s+/i, '');
 }

@@ -1,4 +1,4 @@
-import type { Candidate, Entity, GlobalContext, GraphicSpec, SearchPass, SegmentPlan, Settings, VisualConcept } from '../types';
+import type { Candidate, Entity, GlobalContext, GraphicSpec, SearchPass, SegmentPlan, Settings, UserPrefs, VisualCategory, VisualConcept } from '../types';
 import type { MediaProvider, ProviderContext } from '../providers/types';
 import { commonsFileCandidate } from '../providers/wikimedia';
 import { acceptThreshold, scoreCandidate } from '../rank/score';
@@ -6,6 +6,8 @@ import { depthProfile, targetWidth } from '../settings';
 import { normalizeMediaUrl } from '../dedupe/hash';
 import { isHostBlocked } from '../http';
 import { truncate } from '../nlp/text';
+import { conceptCategory, pickCategories, roleOf, varietyPenalty } from '../nlp/story';
+import { conceptPrefAdjust, isSourceRejected } from '../prefs';
 
 export interface ResearchState {
   recent: Candidate[];
@@ -14,6 +16,19 @@ export interface ResearchState {
   usedIds: Set<string>;
   usedUrls: Set<string>;
   duplicatesRejected: number;
+  /** Categories of the actual picks so far (newest last), for variety control. */
+  recentCats?: VisualCategory[][];
+}
+
+/** Records what was finally used for a timestamp (call after download/fallback decisions). */
+export function recordPick(state: ResearchState, concept: VisualConcept | undefined, c?: Candidate) {
+  if (!concept) return;
+  state.recentCats = [...(state.recentCats ?? []), pickCategories(concept, c)].slice(-40);
+  if (c && c.provider !== 'generated') {
+    state.recent.push(c);
+    state.usedIds.add(c.id);
+    if (c.mediaUrl) state.usedUrls.add(normalizeMediaUrl(c.mediaUrl));
+  }
 }
 
 export interface ResearchDeps {
@@ -25,6 +40,11 @@ export interface ResearchDeps {
   signal?: AbortSignal;
   log?: (level: 'info' | 'warn', msg: string) => void;
   onSubject?: (subject: string) => void;
+  prefs?: UserPrefs;
+  /** Candidates the user rejected for this timestamp. */
+  excludeIds?: Set<string>;
+  /** Override the per-timestamp time budget (ms). */
+  budgetMs?: number;
 }
 
 export interface ResearchResult {
@@ -56,6 +76,7 @@ function providersFor(pass: SearchPass, kind: 'image' | 'video', concept: Visual
     .filter((p) => settings.providers[p.id] !== false && p.available(pctx) && p.kinds.includes(kind))
     .filter((p) => stockOk || (p.id !== 'pexels' && p.id !== 'pixabay'))
     .filter((p) => !p.relevant || p.relevant(`${concept.subject} ${concept.queries.exact.join(' ')}`, pctx))
+    .filter((p) => !isSourceRejected(deps.prefs, p.id))
     .filter((p) => (PROVIDER_FAIL.get(p.id) ?? 0) < 6) // circuit breaker for a failing source
     .filter((p) => !isHostBlocked(hostOf(p.id)));
 }
@@ -86,10 +107,11 @@ export async function researchSegment(plan: SegmentPlan, segmentDuration: number
   const tw = targetWidth(settings.imageQuality);
   const passesRun: SearchPass[] = [];
   const review: Candidate[] = [];
-  const concepts = plan.concepts.slice(0, Math.max(depth.conceptsToTry, 1));
+  // Re-order the plan's ideas with what was actually picked so far (variety) and the user's preferences.
+  const concepts = orderConcepts(plan.concepts, state, deps.prefs).slice(0, Math.max(depth.conceptsToTry, 1));
   const seenQueries = new Set<string>();
   // Per-timestamp time budget: a slow or throttled source must not stall a long project.
-  const budgetMs = SEGMENT_BUDGET_MS[settings.searchDepth];
+  const budgetMs = deps.budgetMs ?? SEGMENT_BUDGET_MS[settings.searchDepth];
   const started = Date.now();
   const remaining = () => budgetMs - (Date.now() - started);
 
@@ -103,6 +125,8 @@ export async function researchSegment(plan: SegmentPlan, segmentDuration: number
 
     // Tailored graphics (comparison maps, timelines, charts, comparison cards) are generated from verified data.
     if (concept.graphic && state.recentGraphics?.slice(-4).includes(concept.subjectKey)) continue;
+    // Generated data cards wait while a comparably strong real-media idea is still untried.
+    if (concept.graphic && roleOf(concept) === 'data' && concepts.some((o) => !o.graphic && (o.adjusted ?? o.score) >= (concept.adjusted ?? concept.score) - 0.2 && concepts.indexOf(o) > concepts.indexOf(concept))) continue;
     if (concept.graphic && concept.graphic.kind !== 'locator_map' && concept.graphic.kind !== 'stat_card') {
       state.recentGraphics = [...(state.recentGraphics ?? []), concept.subjectKey];
       if (!passesRun.includes('generated')) passesRun.push('generated');
@@ -110,7 +134,7 @@ export async function researchSegment(plan: SegmentPlan, segmentDuration: number
     }
 
     const pool = new Map<string, Candidate>();
-    const sc = { context, settings, segmentDuration, recent: state.recent, usedIds: state.usedIds, entities: deps.entities };
+    const sc = { context, settings, segmentDuration, recent: state.recent, usedIds: state.usedIds, entities: deps.entities, prefs: deps.prefs, recentCats: state.recentCats, excludeIds: deps.excludeIds };
     const add = (cands: Candidate[]) => {
       for (const c of cands) {
         if (pool.has(c.id)) continue;
@@ -242,6 +266,20 @@ export async function researchSegment(plan: SegmentPlan, segmentDuration: number
     passesRun,
     missingReason: review.length ? 'Relevant media found only with unclear or restrictive rights — see review links' : 'No sufficiently relevant, eligible media found in the enabled sources',
   };
+}
+
+/** Plan order adjusted by actual variety so far and by the user's preferences (stable for ties). */
+export function orderConcepts(concepts: VisualConcept[], state: Pick<ResearchState, 'recentCats'>, prefs?: UserPrefs): VisualConcept[] {
+  const recent = state.recentCats ?? [];
+  return concepts
+    .map((c, i) => {
+      const cat = conceptCategory(c);
+      const base = c.adjusted ?? c.score;
+      const s = base - varietyPenalty([cat], recent) * (c.score >= 0.85 ? 0.2 : 0.5) + conceptPrefAdjust(prefs, cat);
+      return { c, s, i };
+    })
+    .sort((a, b) => b.s - a.s || a.i - b.i)
+    .map((x) => x.c);
 }
 
 const SEGMENT_BUDGET_MS: Record<Settings['searchDepth'], number> = { fast: 45_000, balanced: 120_000, deep: 240_000, maximum: 480_000 };

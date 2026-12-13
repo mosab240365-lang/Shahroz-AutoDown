@@ -39,6 +39,12 @@ const ORG_WORDS =
   /\b(nation|center|centre|council|department|agency|bureau|company|corporation|corp|inc|ltd|group|association|party|union|church|university|college|institute|office|court|police|army|navy|force|forces|records|entertainment|bank|club|society|foundation|commission|committee|ministry|service|services|administration|federation|league|empire|kingdom|republic|brotherhood|family|crew|cartel|mafia|syndicate|gang|posse)\b/i;
 const PLACE_WORDS = /\b(street|avenue|park|county|city|island|river|mountain|mount|lake|valley|bay|harbor|harbour|square|bridge|coast|beach|hills|heights|village|borough|desert|sea|ocean|gulf|canyon)\b/i;
 
+// Last words that make a name a place or an institution, never a person ("Howard University", "Great Hall").
+const PLACE_SUFFIX = /\b(street|avenue|road|park|county|city|island|islands|river|mountain|mount|lake|valley|bay|harbor|harbour|square|bridge|coast|beach|hills|heights|village|borough|desert|sea|ocean|gulf|canyon|hall|tower|building|palace|station|cathedral|temple|stadium|airport|plaza|center|centre|monument|memorial|cemetery|prison|penitentiary|castle|fort)$/i;
+const ORG_SUFFIX = /\b(university|college|school|institute|museum|church|fund|council|library|court|department|agency|bureau|company|corporation|association|party|union|society|foundation|commission|committee|ministry|administration|league|records|bank|club|band|navy|army|nation)$/i;
+// Honorifics and offices in front of a person's name.
+const HONORIFIC = /^(?:(?:the\s+)?(?:former\s+)?(?:vice\s+president|president|prime\s+minister|chief\s+justice|associate\s+justice|justice|judge|senator|sen\.|governor|gov\.|mayor|general|gen\.|colonel|col\.|captain|capt\.|admiral|lieutenant|lt\.|sergeant|sgt\.|officer|detective|agent|dr\.|doctor|mr\.|mrs\.|ms\.|miss|sir|dame|lord|lady|king|queen|prince|princess|emperor|empress|pharaoh|pope|reverend|rev\.|rabbi|father|sister|brother|professor|prof\.|chancellor|secretary|ambassador|congressman|congresswoman|representative)\s+)+/i;
+
 function cleanPhrase(p: string): string {
   return p
     .replace(/[.,;:!?"“”()\[\]]+$/g, '')
@@ -68,11 +74,29 @@ export function extractEntities(stream: NarrationStream, title: string): Entity[
   const sentenceStarts = new Set(splitSentences(text).map((s) => s.start));
 
   const mentions: RawMention[] = [];
-  const W = String.raw`[\p{Lu}](?:[\p{L}\p{M}'’\-]|\.(?=\p{Lu}))*`;
-  const chunk = new RegExp(String.raw`(?<![\p{L}\p{N}])${W}(?:[ \t]+(?:(?:of|de|del|la|le|du|von|van|bin|ibn|al|da|di)[ \t]+)?${W})*`, 'gu');
+  // Court cases ("Brown v. Board of Education of Topeka") are one entity, not two names.
+  const caseSpans: [number, number][] = [];
+  const caseRx = /(?<![\p{L}])([\p{Lu}][\p{L}'’-]+(?:\s[\p{Lu}][\p{L}'’-]+)*)\s+v(?:s)?\.\s+([\p{Lu}][\p{L}'’-]+(?:\s(?:of|of the|for|and)?\s?[\p{Lu}][\p{L}'’-]+)*)/gu;
+  for (const m of text.matchAll(caseRx)) {
+    const name = `${m[1]} v. ${m[2]}`.replace(/\s+/g, ' ');
+    mentions.push({ name, pos: m.index ?? 0, hint: 'event' });
+    caseSpans.push([m.index ?? 0, (m.index ?? 0) + m[0].length]);
+  }
+  const inCase = (pos: number) => caseSpans.some(([a, b]) => pos >= a && pos < b);
+  // A capitalised word, or an initial such as the "A." in "John A. Roebling" / "P. T. Barnum".
+  const W = String.raw`(?:[\p{Lu}]\.(?=[ \t]+[\p{Lu}])|[\p{Lu}](?:[\p{L}\p{M}'’\-]|\.(?=\p{Lu}))*)`;
+  const chunk = new RegExp(String.raw`(?<![\p{L}\p{N}])${W}(?:[ \t]+(?:(?:of[ \t]+the|of|de|del|la|le|du|von|van|bin|ibn|al|da|di)[ \t]+)?${W})*`, 'gu');
   for (const m of text.matchAll(chunk)) {
     let phrase = m[0];
     let pos = m.index ?? 0;
+    if (inCase(pos)) continue;
+    let honorific = false;
+    const hm = phrase.match(HONORIFIC);
+    if (hm && phrase.length > hm[0].length && !PLACE_SUFFIX.test(phrase) && !ORG_SUFFIX.test(phrase)) {
+      honorific = true;
+      pos += hm[0].length;
+      phrase = phrase.slice(hm[0].length);
+    }
     // Drop leading sentence starters ("These New York Bloods" → "New York Bloods").
     let words = phrase.split(/\s+/);
     while (words.length && SENTENCE_STARTERS.has(words[0].toLowerCase().replace(/[^a-z]/g, ''))) {
@@ -93,7 +117,11 @@ export function extractEntities(stream: NarrationStream, title: string): Entity[
     }
     // Remove month prefixes such as "May" in "May Manhattan"
     let hint: EntityKind = 'unknown';
-    if (people.has(key)) hint = 'person';
+    const last = phrase.split(/\s+/).slice(-1)[0];
+    if (PLACE_SUFFIX.test(last) && words.length > 1) hint = 'place';
+    else if (ORG_SUFFIX.test(last) && words.length > 1) hint = 'organization';
+    else if (honorific || (people.has(key) && words.length > 1) || /^(?:[\p{Lu}][\p{L}'’-]+|[\p{Lu}]\.)(?:\s[\p{Lu}]\.)+\s[\p{Lu}][\p{L}'’-]+$/u.test(phrase)) hint = 'person';
+    else if (people.has(key)) hint = 'person';
     else if (orgs.has(key) || ORG_WORDS.test(phrase)) hint = 'organization';
     else if (places.has(key) || lookupGazetteer(phrase) || PLACE_WORDS.test(phrase)) hint = 'place';
     else if (/^[\p{Lu}][\p{Ll}]+s$/u.test(phrase) && !lowerText.includes(` ${key} `)) hint = 'organization'; // Bloods, Crips, Israelites
@@ -104,7 +132,11 @@ export function extractEntities(stream: NarrationStream, title: string): Entity[
     for (let n = parts.length - 1; n >= 1; n--) {
       const prefix = parts.slice(0, n).join(' ');
       const pk = normalizeKey(prefix);
-      if (places.has(pk) || lookupGazetteer(prefix)) {
+      const rest1 = parts.slice(n).join(' ');
+      // Only "<Place> <Group>" ("New York Bloods"), never a person ("Washington Roebling") or a
+      // place name ("Brooklyn Heights").
+      const groupRest = /^[\p{Lu}][\p{Ll}]+s$/u.test(rest1) && !PLACE_SUFFIX.test(rest1) && hint !== 'person';
+      if ((places.has(pk) || lookupGazetteer(prefix)) && (groupRest || ORG_SUFFIX.test(rest1))) {
         mentions.push({ name: prefix, pos, hint: 'place' });
         const rest0 = parts.slice(n).join(' ');
         if ((hint === 'place' || hint === 'unknown') && /^[\p{Lu}][\p{Ll}]+s$/u.test(rest0)) mentions[mentions.length - 2].hint = 'organization';
@@ -131,17 +163,39 @@ export function extractEntities(stream: NarrationStream, title: string): Entity[
     if (e.kind === 'unknown' && mn.hint !== 'unknown') e.kind = mn.hint;
   }
 
-  // Surname-only mentions ("Portee") become aliases of the full person entity.
+  // Short forms of a full name ("Emily Roebling" → "Emily Warren Roebling") become aliases.
+  const words = (k: string) => k.split(' ');
   const persons = [...byKey.values()].filter((e) => e.kind === 'person' && e.key.includes(' '));
+  for (const e of [...persons]) {
+    const w = words(e.key);
+    const owner = persons.find((p) => p !== e && byKey.has(p.key) && words(p.key).length > w.length && words(p.key)[0] === w[0] && words(p.key).slice(-1)[0] === w[w.length - 1]);
+    if (owner) {
+      owner.mentions += e.mentions;
+      owner.aliases.push(e.name);
+      for (const s of e.segments) if (!owner.segments.includes(s)) owner.segments.push(s);
+      byKey.delete(e.key);
+    }
+  }
+  // Surname-only mentions ("Portee") become aliases of the full person entity, but only when one
+  // person has that name: "Roebling" alone is ambiguous in a story about three Roeblings.
+  const fullPersons = [...byKey.values()].filter((e) => e.kind === 'person' && e.key.includes(' '));
   for (const e of [...byKey.values()]) {
     if (e.key.includes(' ')) continue;
-    const owner = persons.find((p) => p.key.split(' ').slice(-1)[0] === e.key || p.key.split(' ')[0] === e.key);
+    const owners = fullPersons.filter((p) => words(p.key).slice(-1)[0] === e.key || words(p.key)[0] === e.key);
+    const owner = owners.length === 1 ? owners[0] : undefined;
+    if (owners.length > 1) e.kind = 'unknown';
     if (owner && owner !== e) {
       owner.mentions += e.mentions;
       owner.aliases.push(e.name);
       for (const s of e.segments) if (!owner.segments.includes(s)) owner.segments.push(s);
       byKey.delete(e.key);
     }
+  }
+
+  const surnames = new Set([...byKey.values()].filter((e) => e.kind === 'person' && e.key.includes(' ')).map((e) => e.key.split(' ').slice(-1)[0]));
+  for (const e of byKey.values()) {
+    const w = e.key.split(' ');
+    if (e.kind === 'unknown' && w.length >= 2 && w.length <= 4 && surnames.has(w[w.length - 1])) e.kind = 'person';
   }
 
   const list = [...byKey.values()];

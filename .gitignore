@@ -5,3 +5,4 @@ release/
 .e2e/
 test-results/
 .DS_Store
+.eval-cache/

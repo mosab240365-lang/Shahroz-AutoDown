@@ -1,9 +1,10 @@
 import nlp from 'compromise';
-import type { Entity, GeoPoint, GlobalContext, GraphicSpec, ParsedSegment, SegmentPlan, Settings, VisualConcept, VisualType } from '../types';
+import type { Entity, GeoPoint, GlobalContext, GraphicSpec, ParsedSegment, SegmentPlan, Settings, StoryPeriod, StoryPosition, VisualCategory, VisualConcept, VisualRole, VisualType } from '../types';
 import type { NarrationStream } from './entities';
 import { contentTerms, extractYears, normalizeKey, splitSentences, stem, STOPWORDS, truncate, uniq, VISUALLY_EMPTY } from './text';
 import { lookupGazetteer } from './gazetteer';
 import { nicheProfile } from './niche';
+import { conceptCategory, extractPeriod, ROLE_LADDER, roleOf, varietyPenalty } from './story';
 
 /**
  * Turns each timestamp into a ranked list of visual concepts.
@@ -18,7 +19,7 @@ const RX = {
   legalDoc: /\b(indictment|documents?|records?|filings?|report|guide|memo|letters?|ruling|transcripts?|warrant|affidavit|complaint|bulletin|assessment)\b/i,
   move: /\b(moved|migrat\w*|spread|expand\w*|travel+ed|fled|relocat\w*|arrived|crossed|journey|route|headed|sailed|marched|invaded|across the country)\b/i,
   compare: /\b(separate|different|versus|vs\.?|compar\w*|unlike|apart|rivals?|rivalry|both|neither|opposite|whereas|tell them apart)\b/i,
-  event: /\b(war|battle|riots?|protests?|attacks?|bomb\w*|shootings?|massacre|fire|earthquake|flood|explosion|elections?|launch\w*|crash|invasion|siege|revolution|strike|uprising|raid|ceremony|funeral|inauguration)\b/i,
+  event: /\b(war|battle|riots?|protests?|attacks?|bomb\w*|shootings?|massacre|fire|earthquake|flood|explosion|elections?|launch\w*|lifted off|liftoff|landed|landing|splash(?:ed)? ?down|crash|invasion|siege|revolution|strike|uprising|raid|ceremony|funeral|inauguration|stampede|collapse|disaster|opening|opened to the public|parade|march)\b/i,
   police: /\b(police|officers?|cops?|detectives?|nypd|lapd|fbi|dea|agents?|law enforcement|investigators?)\b/i,
   prison: /\b(prisons?|jails?|inmates?|incarcerat\w*|rikers|penitentiary|correctional|behind bars|locked up)\b/i,
   money: /\b(revenue|profits?|sales|billion|million|dollars?|\$\d|market|stock|shares)\b/i,
@@ -100,6 +101,26 @@ function nounPhrases(text: string): string[] {
 const PERSON_ROLE =
   /\b(leaders?|members?|associates?|founders?|boss(?:es)?|bosses|men|man|woman|women|boys?|girls?|suspects?|victims?|killers?|rappers?|prosecutors?|defendants?|informants?|witness(?:es)?|brothers?|sisters?|sons?|daughters?|wife|husband|mother|father|friends?|kingpins?|soldiers?|gangsters?|teens?|youths?|people|person|individuals?|figures?|someone|anyone)$/i;
 
+const EVENT_SYNONYMS: Record<string, string[]> = {
+  launch: ['liftoff', 'launch pad'],
+  landing: ['landed', 'lunar surface'],
+  splashdown: ['recovery', 'splash down'],
+  opening: ['opened', 'opening ceremony', 'dedication'],
+  stampede: ['panic', 'crowd'],
+};
+
+/** Turns event verbs into the noun an archive would use ("lifted off" → "launch"). */
+function eventNoun(ev: string): string {
+  const e = ev.toLowerCase();
+  if (/launch|lift/.test(e)) return 'launch';
+  if (/land/.test(e)) return 'landing';
+  if (/splash/.test(e)) return 'splashdown';
+  if (/open/.test(e)) return 'opening';
+  if (/bomb/.test(e)) return 'bombing';
+  if (/shooting/.test(e)) return 'shooting';
+  return e.replace(/s$/, '');
+}
+
 function numberFacts(text: string): string[] {
   const out: string[] = [];
   for (const m of text.matchAll(/\b(\d[\d,.]*\s*(?:%|percent|million|billion|thousand)?(?:-\w+)?)\s+([a-z][a-z-]+(?:\s[a-z-]+)?)/gi)) {
@@ -146,10 +167,13 @@ export function planSegments(input: PlannerInput): SegmentPlan[] {
   const mainPlace = places.sort((a, b) => b.mentions - a.mentions)[0];
   const topicEntity = ents.get(key(context.mainTopic));
   const plans: SegmentPlan[] = [];
-  const recentSubjects: string[] = [];
-  const recentTypes: VisualType[] = [];
   let lastYear: number | undefined;
+  let lastPeriod: StoryPeriod | undefined;
+  let lastPlace: Entity | undefined;
+  let lastFocus: string | undefined;
+  const info: { focus?: string; focusName?: string; period: StoryPeriod; place?: string; people: string[]; explicitPeriod: boolean }[] = [];
   let legalPlace: Entity | undefined;
+  let legalPlaceSeg = -99;
 
   for (const seg of segments) {
     const [s0, s1] = stream.offsets[seg.index];
@@ -181,7 +205,14 @@ export function planSegments(input: PlannerInput): SegmentPlan[] {
     const resolved: string[] = [];
     const notes: string[] = [];
     if (PRONOUN_PERSON.test(segText)) {
-      const p = lastOf((e) => e.kind === 'person');
+      // The most salient person among those named in the last two sentences (and the story's subject):
+      // "Johnson nominated him… He became the first…" refers to Marshall, not Johnson.
+      const prevSents = sentences.filter((st) => st.end <= s0 + 1).slice(-2);
+      const windowStart = prevSents[0]?.start ?? 0;
+      const recentPeople = uniq(before.filter((sp) => sp.start >= windowStart).map((sp) => ents.get(sp.key)).filter((e): e is Entity => !!e && e.kind === 'person'));
+      if (topicEntity?.kind === 'person' && !recentPeople.includes(topicEntity)) recentPeople.push(topicEntity);
+      const salient = recentPeople.sort((a, b) => b.mentions - a.mentions)[0];
+      const p = salient ?? lastOf((e) => e.kind === 'person');
       if (p) {
         resolved.push(p.key);
         notes.push(`“${segText.match(PRONOUN_PERSON)?.[0]}” → ${p.name}`);
@@ -206,6 +237,17 @@ export function planSegments(input: PlannerInput): SegmentPlan[] {
     if (!years.length && PRONOUN_YEAR.test(segText) && lastYear) years = [lastYear];
     if (years.length) lastYear = years[years.length - 1];
 
+    // Story period: the timestamp's own words, then its sentence, then carried forward, then the whole story.
+    const segP = extractPeriod(segText);
+    const sentP = segP ? undefined : extractPeriod(contextText);
+    let period: StoryPeriod;
+    if (segP) period = { ...segP, source: segP.source === 'present' ? 'present' : 'segment' };
+    else if (sentP) period = { ...sentP, source: sentP.source === 'present' ? 'present' : 'sentence' };
+    else if (lastPeriod) period = { ...lastPeriod, source: lastPeriod.source === 'present' ? 'present' : 'inherited' };
+    else if (context.period.from !== null) period = { from: context.period.from, to: context.period.to ?? context.period.from, source: 'topic' };
+    else period = { source: 'none' };
+    if (segP || sentP) lastPeriod = period;
+
     const explicit = inSeg.map((k) => ents.get(k)!).filter(Boolean);
     const contextual = [...inContext, ...resolved].map((k) => ents.get(k)!).filter(Boolean);
     const all = uniq([...explicit, ...contextual]);
@@ -213,7 +255,23 @@ export function planSegments(input: PlannerInput): SegmentPlan[] {
     const allPlaces = all.filter((e) => e.kind === 'place');
     const allOrgs = all.filter((e) => e.kind === 'organization');
     const localPlace = allPlaces[0] ?? lastOf((e) => e.kind === 'place') ?? mainPlace;
-    const year = years[0];
+    const year = years[0] ?? (period.source === 'inherited' || period.source === 'sentence' || period.source === 'segment' ? period.year : undefined);
+
+    // Scene focus: keep the current subject while it is still being discussed; otherwise the most
+    // salient explicit entity (person > organisation > event > place).
+    const present = new Set([...inSeg, ...resolved]);
+    const prio = (e: Entity) => (e.kind === 'person' ? 0 : e.kind === 'organization' ? 1 : e.kind === 'event' ? 2 : e.kind === 'place' ? 3 : 4);
+    let focus: string | undefined;
+    if (lastFocus && present.has(lastFocus)) focus = lastFocus;
+    else {
+      const cand = [...explicit, ...contextual].filter((e) => e.kind !== 'date' && e.kind !== 'unknown').sort((a, b) => prio(a) - prio(b))[0];
+      focus = cand?.key ?? lastFocus;
+    }
+    lastFocus = focus;
+    if (allPlaces[0]) lastPlace = allPlaces[0];
+    const activePlace = allPlaces[0] ?? lastPlace;
+    const people = uniq([...explicit, ...contextual].filter((e) => e.kind === 'person').map((e) => e.key));
+    info.push({ focus, focusName: focus ? ents.get(focus)?.name : undefined, period, place: activePlace?.name, people, explicitPeriod: !!(segP || sentP) });
     const concepts: VisualConcept[] = [];
     const sharedTerms = contentTerms(contextText).filter((t) => !VISUALLY_EMPTY.has(t));
 
@@ -261,8 +319,26 @@ export function planSegments(input: PlannerInput): SegmentPlan[] {
       const placeInLegal = legalSentences
         .flatMap((st) => spans.filter((sp) => sp.start >= st.start && sp.end <= st.end).map((sp) => ents.get(sp.key)!))
         .find((e) => e && e.kind === 'place');
-      if (placeInLegal) legalPlace = placeInLegal;
-      const courtPlace = placeInLegal ?? legalPlace ?? mainPlace;
+      if (placeInLegal) {
+        legalPlace = placeInLegal;
+        legalPlaceSeg = seg.index;
+      }
+      // A named court ("the Supreme Court") is its own building; a remembered city only stays valid briefly.
+      const namedCourt = [...explicit, ...contextual].find((e) => e.kind === 'organization' && /\bcourt$/i.test(e.name));
+      const recentLegalPlace = legalPlace && seg.index - legalPlaceSeg <= 3 ? legalPlace : undefined;
+      const courtPlace = namedCourt ? undefined : placeInLegal ?? recentLegalPlace ?? mainPlace;
+      if (namedCourt) {
+        const subj = `${namedCourt.name} building`;
+        const c = baseConcept('building', subj, `Narration refers to the ${namedCourt.name}; its building sets the scene.`, inSeg.includes(namedCourt.key) ? 0.84 : 0.6, {
+          entities: [namedCourt.key],
+          requiredAny: [namedCourt.name, ...namedCourt.aliases],
+          headTerms: ['building', 'court', 'courthouse', 'hall', 'chamber'],
+          terms: contentTerms(`${subj} ${namedCourt.description ?? ''}`),
+          year,
+        });
+        c.queries = { exact: [subj, namedCourt.name], expanded: namedCourt.aliases.slice(0, 2), archival: [`${namedCourt.name} ${year ?? ''}`.trim()], contextual: [namedCourt.name] };
+        concepts.push(c);
+      }
       if (courtPlace) {
         const localPlace = courtPlace;
         const subj = `${localPlace.name} ${fed ? 'federal courthouse' : 'courthouse'}`;
@@ -361,17 +437,42 @@ export function planSegments(input: PlannerInput): SegmentPlan[] {
       }
     }
 
-    // 7. Events
-    const ev = contextText.match(RX.event)?.[0];
-    if (ev) {
-      const subj = `${ev.toLowerCase()} ${localPlace?.name ?? ''} ${year ?? ''}`.replace(/\s+/g, ' ').trim();
-      const c = baseConcept('archival_photo', subj, `Narration describes a ${ev.toLowerCase()}; archival imagery of the event.`, RX.event.test(segText) ? 0.76 : 0.5, {
-        place: localPlace?.name,
-        headTerms: [ev.toLowerCase()],
-        terms: contentTerms(subj),
+    // 7a. Named events and cases ("Brown v. Board of Education", "Battle of Gettysburg")
+    for (const e of all.filter((x) => x.kind === 'event')) {
+      const isExplicit = inSeg.includes(e.key);
+      const short = e.name.replace(/\s+of\s+[\p{Lu}][\p{L}]+$/u, '');
+      const c = baseConcept('archival_photo', e.name, `Narration refers to ${e.name}; archival material about it.`, isExplicit ? 0.86 : 0.5, {
+        role: 'event',
+        entities: [e.key],
+        requiredAny: uniq([e.name, short, ...e.aliases]),
+        terms: contentTerms(`${e.name} ${e.description ?? ''}`),
         year,
       });
-      c.queries = { exact: [subj], expanded: [`${localPlace?.name ?? ''} ${ev}`.trim()], archival: [subj], contextual: [ev.toLowerCase()] };
+      c.queries = { exact: uniq([e.name, short]), expanded: e.aliases.slice(0, 2), archival: [year ? `${short} ${year}` : short], contextual: [] };
+      concepts.push(c);
+    }
+
+    // 7. Events
+    const ev = (segText.match(RX.event) ?? contextText.match(RX.event))?.[0];
+    if (ev) {
+      const noun = eventNoun(ev);
+      // "Apollo 11 launch 1969", "Brooklyn Bridge opening 1883": the subject plus the event, not raw verbs.
+      const subjectName = topicEntity && topicEntity.kind !== 'person' && !/war|battle|riot|protest|election/i.test(noun) ? topicEntity.name : localPlace?.name ?? '';
+      const subj = `${subjectName} ${noun} ${year ?? ''}`.replace(/\s+/g, ' ').trim();
+      const evScore = RX.event.test(segText) ? (years.length ? 0.86 : 0.76) : 0.5;
+      const c = baseConcept('archival_photo', subj, `Narration describes a ${noun}; archival imagery of the event.`, evScore, {
+        role: 'event',
+        place: localPlace?.name,
+        headTerms: uniq([noun, ev.toLowerCase(), ...EVENT_SYNONYMS[noun] ?? []]),
+        terms: contentTerms(`${subj} ${localPlace?.name ?? ''}`),
+        year,
+      });
+      c.queries = {
+        exact: uniq([subj, `${subjectName} ${noun}`.trim()]),
+        expanded: uniq([`${localPlace?.name ?? ''} ${noun}`.trim(), ...(EVENT_SYNONYMS[noun] ?? []).slice(0, 1).map((w) => `${subjectName} ${w}`.trim())]),
+        archival: [subj],
+        contextual: [noun],
+      };
       concepts.push(c);
     }
 
@@ -431,22 +532,34 @@ export function planSegments(input: PlannerInput): SegmentPlan[] {
     const nps = nounPhrases(contextText).filter((np) => {
       const k = key(np);
       if (PERSON_ROLE.test(np)) return false; // any photo would show some other, specific person
-      return !context.entities.some((e) => e.key === k || k.includes(e.key)) && np.split(' ').some((w) => !VISUALLY_EMPTY.has(stem(w.toLowerCase())) && w.length > 3);
+      return !context.entities.some((e) => e.key === k || k.includes(e.key) || e.aliases.some((a) => key(a) === k)) && np.split(' ').some((w) => /\p{L}{4,}/u.test(w) && !VISUALLY_EMPTY.has(stem(w.toLowerCase())));
     });
     for (const np of nps.slice(0, 2)) {
       const subj = ctxPlace && !RX.science.test(np) ? `${np} ${ctxPlace}` : np;
       const c = baseConcept('contextual', subj, `Supporting imagery for “${np}”.`, 0.38, { terms: contentTerms(subj), headTerms: [np.split(' ').slice(-1)[0].toLowerCase()], place: ctxPlace || undefined, year });
-      c.queries = { exact: [subj], expanded: [np], archival: [np], contextual: [np] };
+      const withTopic = topicEntity && topicEntity.kind !== 'person' && !key(np).includes(topicEntity.key) ? `${np} ${topicEntity.name}` : '';
+      c.queries = { exact: uniq([withTopic, subj].filter(Boolean)), expanded: [np], archival: uniq([withTopic, np].filter(Boolean)), contextual: [np] };
       concepts.push(c);
     }
 
     // 13. Topic fallback
     if (topicEntity) {
-      const c = baseConcept(context.niche === 'true_crime' ? 'archival_photo' : 'contextual', topicEntity.name, `General imagery for the main topic, ${topicEntity.name}.`, 0.3, {
+      // Period-aware imagery of the main subject (e.g. "Brooklyn Bridge 1870s" while the narration is in the 1870s).
+      const archivalNiche = ['true_crime', 'history', 'biblical', 'hiphop'].includes(context.niche);
+      const decade = period.from !== undefined && period.from > 1800 && period.source !== 'present' && period.source !== 'none' ? `${Math.floor(period.from / 10) * 10}s` : '';
+      const subj = decade && archivalNiche ? `${topicEntity.name} ${decade}` : topicEntity.name;
+      const c = baseConcept(archivalNiche ? 'archival_photo' : 'contextual', subj, `Imagery of the main subject, ${topicEntity.name}${decade ? `, from the ${decade}` : ''}.`, 0.33, {
         entities: [topicEntity.key],
-        terms: contentTerms(topicEntity.name),
+        requiredAny: [topicEntity.name, ...topicEntity.aliases],
+        terms: contentTerms(`${topicEntity.name} ${topicEntity.description ?? ''}`),
+        year,
       });
-      c.queries = { exact: [topicEntity.name], expanded: topicEntity.aliases.slice(0, 3), archival: [topicEntity.name], contextual: mainPlace ? [`${mainPlace.name} ${niche.locationSuffixes[0] ?? ''}`.trim()] : [] };
+      c.queries = {
+        exact: uniq([subj, topicEntity.name]),
+        expanded: topicEntity.aliases.slice(0, 3),
+        archival: uniq([decade ? `${topicEntity.name} ${decade}` : topicEntity.name, year ? `${topicEntity.name} ${year}` : '']).filter(Boolean),
+        contextual: mainPlace ? [`${mainPlace.name} ${niche.locationSuffixes[0] ?? ''}`.trim()] : [],
+      };
       concepts.push(c);
     }
     if (!concepts.length && mainPlace) {
@@ -475,21 +588,10 @@ export function planSegments(input: PlannerInput): SegmentPlan[] {
     }
     const ranked = [...bySubject.values()].sort((a, b) => b.score - a.score);
 
-    // Rotation: complementary visuals for consecutive segments about the same event.
-    let chosen = 0;
-    const adjusted = ranked.map((c, i) => {
-      let s = c.score;
-      if (recentSubjects.slice(-2).includes(c.subjectKey)) s -= 0.5;
-      else if (recentSubjects.slice(-6).includes(c.subjectKey)) s -= 0.2;
-      if (c.graphic && recentTypes.slice(-1).some((t) => ['map', 'comparison_map', 'timeline', 'chart', 'comparison', 'stat_card'].includes(t))) s -= 0.15;
-      return { i, s };
-    });
-    adjusted.sort((a, b) => b.s - a.s);
-    if (adjusted.length) chosen = adjusted[0].i;
-    const finalConcepts = ranked.length ? [ranked[chosen], ...ranked.filter((_, i) => i !== chosen)] : [];
-    if (finalConcepts[0]) {
-      recentSubjects.push(finalConcepts[0].subjectKey);
-      recentTypes.push(finalConcepts[0].type);
+    for (const c of ranked) {
+      c.period = period;
+      if (c.year === undefined && year !== undefined && !c.graphic) c.year = year;
+      c.role = roleOf(c);
     }
 
     plans.push({
@@ -499,9 +601,93 @@ export function planSegments(input: PlannerInput): SegmentPlan[] {
       entities: inSeg,
       resolvedEntities: uniq([...inContext, ...resolved]),
       years,
-      concepts: finalConcepts,
+      concepts: ranked,
       chosen: 0,
     });
   }
+
+  applyContinuity(plans, info);
   return plans;
 }
+
+/**
+ * Groups timestamps into scenes (runs about the same subject and period) and orders each timestamp's
+ * concepts so consecutive timestamps get complementary visuals: establishing shot, person, record,
+ * geography, event; adapted to what the narration actually offers.
+ */
+export function applyContinuity(plans: SegmentPlan[], info: { focus?: string; focusName?: string; period: StoryPeriod; place?: string; people: string[]; explicitPeriod: boolean }[]) {
+  // 1. Scenes
+  const sceneOf: number[] = [];
+  let sceneId = 0;
+  for (let i = 0; i < plans.length; i++) {
+    if (i > 0) {
+      const prev = info[i - 1];
+      const cur = info[i];
+      const focusChanged = cur.focus !== prev.focus;
+      const pe = prev.period.year ?? prev.period.from;
+      const ce = cur.period.year ?? cur.period.from;
+      const periodJump = cur.explicitPeriod && pe !== undefined && ce !== undefined && Math.abs(ce - pe) > 3;
+      if (focusChanged || periodJump) sceneId++;
+    }
+    sceneOf.push(sceneId);
+  }
+  const sceneLen = new Map<number, number>();
+  for (const id of sceneOf) sceneLen.set(id, (sceneLen.get(id) ?? 0) + 1);
+
+  // 2. Ordering with role ladder + variety
+  const recentSubjects: string[] = [];
+  const recentCats: VisualCategory[][] = [];
+  let lastChosen: VisualConcept | undefined;
+  let usedRoles = new Set<VisualRole>();
+  let pos = 0;
+  void pos;
+  for (let i = 0; i < plans.length; i++) {
+    const plan = plans[i];
+    if (i === 0 || sceneOf[i] !== sceneOf[i - 1]) {
+      usedRoles = new Set();
+      pos = 0;
+    } else pos++;
+    const len = sceneLen.get(sceneOf[i]) ?? 1;
+    const sameScene = i > 0 && sceneOf[i] === sceneOf[i - 1];
+    const prevRole = sameScene && lastChosen ? roleOf(lastChosen) : undefined;
+    const available = new Set(plan.concepts.map((c) => roleOf(c)));
+    // The next unused rung of the ladder that this timestamp can actually supply.
+    let desired: VisualRole | undefined;
+    if (len >= 2) desired = ROLE_LADDER.find((r) => !usedRoles.has(r) && available.has(r));
+    for (const c of plan.concepts) {
+      let s = c.score;
+      const role = roleOf(c);
+      if (desired && role === desired) s += 0.15;
+      // Real footage/records first: generated data cards are used when nothing real fits.
+      if (role === 'data') s -= 0.12;
+      if (prevRole && role === prevRole) s -= lastChosen && lastChosen.subjectKey !== c.subjectKey ? 0.15 : 0.3;
+      if (recentSubjects.slice(-2).includes(c.subjectKey)) s -= 0.5;
+      else if (recentSubjects.slice(-6).includes(c.subjectKey)) s -= 0.2;
+      if (c.graphic && lastChosen?.graphic) s -= 0.15;
+      // Something the narration names explicitly resists variety penalties (an editor would still show it).
+      s -= varietyPenalty([conceptCategory(c)], recentCats) * (c.score >= 0.85 ? 0.5 : 0.8);
+      c.adjusted = Number(s.toFixed(3));
+    }
+    plan.concepts.sort((a, b) => (b.adjusted ?? b.score) - (a.adjusted ?? a.score));
+    const chosen = plan.concepts[0];
+    if (chosen) {
+      recentSubjects.push(chosen.subjectKey);
+      recentCats.push([conceptCategory(chosen)]);
+      usedRoles.add(roleOf(chosen));
+      lastChosen = chosen;
+    }
+    const inf = info[i];
+    const story: StoryPosition = {
+      sceneId: sceneOf[i],
+      scenePos: pos,
+      sceneLength: len,
+      focus: inf.focus,
+      focusName: inf.focusName,
+      period: inf.period,
+      place: inf.place,
+      people: inf.people,
+    };
+    plan.story = story;
+  }
+}
+

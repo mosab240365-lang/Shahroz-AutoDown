@@ -1,10 +1,74 @@
-import type { Settings } from '../../shared/types';
+import type { PrefChoice, Settings, UserPrefs, VisualCategory } from '../../shared/types';
+import { CATEGORY_LABELS } from '../../shared/nlp/story';
+import { emptyPrefs } from '../../shared/prefs';
 import { capabilityMatrix } from '../../shared/providers/registry';
 import { DEFAULT_MODELS } from '../../shared/ai/llm';
 
 interface Props {
   settings: Settings;
   onChange: (s: Settings) => void;
+  prefs: UserPrefs;
+  onPrefs: (p: UserPrefs) => Promise<void>;
+}
+
+const CHOICES: [PrefChoice, string][] = [
+  ['favorite', '★ Favourite'],
+  ['neutral', 'Neutral'],
+  ['rejected', '✕ Avoid'],
+];
+
+function PrefRow(props: { label: string; choice: PrefChoice | undefined; learned?: { up: number; down: number }; onChange: (c: PrefChoice) => void }) {
+  const l = props.learned;
+  return (
+    <div className="pref-row">
+      <span>{props.label}</span>
+      <small className="muted">{l && (l.up || l.down) ? `👍 ${l.up} · 👎 ${l.down}` : ''}</small>
+      <div className="seg-toggle">
+        {CHOICES.map(([v, label]) => (
+          <button key={v} className={`chip ${(props.choice ?? 'neutral') === v ? 'on' : ''}`} onClick={() => props.onChange(v)}>
+            {label}
+          </button>
+        ))}
+      </div>
+    </div>
+  );
+}
+
+function PreferencesSection({ prefs, onPrefs, providers }: { prefs: UserPrefs; onPrefs: (p: UserPrefs) => Promise<void>; providers: string[] }) {
+  const cats = Object.keys(CATEGORY_LABELS) as VisualCategory[];
+  return (
+    <>
+      <h4>Your preferences</h4>
+      <p className="muted">
+        Learned from your 👍/👎 on picks and from the choices below. Stored only in this browser and used to rank visuals in every future project. “Avoid” on a source turns it off; on a visual type it is used only when nothing else fits.
+      </p>
+      <div className="prefs">
+        <div>
+          <b>Visual types</b>
+          {cats.map((c) => (
+            <PrefRow key={c} label={CATEGORY_LABELS[c]} choice={prefs.types[c]} learned={prefs.feedback.types[c]} onChange={(v) => void onPrefs({ ...prefs, types: { ...prefs.types, [c]: v } })} />
+          ))}
+        </div>
+        <div>
+          <b>Sources</b>
+          {providers.map((id) => (
+            <PrefRow key={id} label={id} choice={prefs.sources[id]} learned={prefs.feedback.sources[id]} onChange={(v) => void onPrefs({ ...prefs, sources: { ...prefs.sources, [id]: v } })} />
+          ))}
+          <div className="pref-actions">
+            <button className="ghost small" onClick={() => void onPrefs({ ...prefs, feedback: { types: {}, sources: {} } })}>
+              Clear learned feedback
+            </button>
+            <button className="ghost small" disabled={!prefs.rejectedAssets.length} onClick={() => void onPrefs({ ...prefs, rejectedAssets: [] })}>
+              Forget rejected visuals ({Math.ceil(prefs.rejectedAssets.length / 2)})
+            </button>
+            <button className="ghost small" onClick={() => void onPrefs(emptyPrefs())}>
+              Reset all preferences
+            </button>
+          </div>
+        </div>
+      </div>
+    </>
+  );
 }
 
 function Select<T extends string | number>(props: { label: string; value: T; options: [T, string][]; onChange: (v: T) => void; hint?: string }) {
@@ -30,7 +94,7 @@ function Select<T extends string | number>(props: { label: string; value: T; opt
   );
 }
 
-export function SettingsPanel({ settings: s, onChange }: Props) {
+export function SettingsPanel({ settings: s, onChange, prefs, onPrefs }: Props) {
   const set = <K extends keyof Settings>(k: K, v: Settings[K]) => onChange({ ...s, [k]: v });
   const caps = capabilityMatrix(s.providers, { keys: s.keys, niche: 'general' });
   return (
@@ -168,6 +232,8 @@ export function SettingsPanel({ settings: s, onChange }: Props) {
           </label>
         ))}
       </div>
+
+      <PreferencesSection prefs={prefs} onPrefs={onPrefs} providers={Object.keys(s.providers)} />
 
       <h4>Optional API keys</h4>
       <p className="muted">Stored only in this browser (chrome.storage.local). Never written to project files, reports or logs.</p>

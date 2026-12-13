@@ -59,6 +59,43 @@ press **FIND & DOWNLOAD VISUALS**. Everything else happens automatically.
 7. **Writes reports** to `Reports/`: Sources.csv, Visual_Timeline.csv, Attributions.txt,
    Missing_Visuals.csv, Project.json and Research_Report.html.
 
+## How it chooses visuals: thinking like an editor
+
+- **Whole story first.** The script is split into scenes (runs of timestamps about the same subject).
+  Every timestamp knows its historical period, even when the narration doesn't restate it: "In May
+  2001…" carries forward until a new date appears. It also knows the active place and the people it
+  refers back to ("He", "the gang").
+- **Complementary shots.** Within a scene, consecutive timestamps move through an editor's sequence
+  as far as the narration allows: establishing shot of the place → the person → a historical record →
+  geographic context (map) → event footage. The same subject or role is not repeated back to back,
+  and project-wide quotas stop portraits, maps, documents, stock or text cards from dominating.
+- **Right period.** For a passage about the 1870s, a 2016 photo can't stand in for a historical
+  event or record. A modern photo of a place that still exists may be used, but it is labelled
+  "Modern view" in the dashboard and reports.
+- **Right person.** A portrait is used only when there is evidence it shows that exact person: the
+  person's own Wikidata image, a caption naming them in full, or a Commons category for them.
+  - A surname alone is not enough, and relatives who share it are never substituted.
+  - "Grave of…", "statue of…" and "son of…" captions are rejected, as are photos dated before the
+    person was born.
+  - Pictures of people who are not in the story are never used.
+- **No gaps if avoidable.** After the main pass, timestamps left with a text card or nothing are
+  searched again. That search uses images from the Wikipedia articles of the story's own people,
+  places and organisations (with their captions), ideas from neighbouring timestamps, and
+  period-specific views.
+- **Quality control.** Broken, truncated, blank, black or empty-page files are rejected, along with
+  logos, icons, placeholders, banner-shaped strips and photos taken far from the named place.
+- **You stay in charge of every timestamp.** Each row in the timeline has these actions:
+  - **Search again…**: optionally type what you want to see.
+  - **Reject & replace**: never use this visual again, and find another.
+  - **Choose**: pick from the candidates already found.
+  - **👍/👎**: rate the pick.
+
+  The file keeps its timestamp name, and a visual you chose is never overwritten by automatic
+  retries.
+- **It learns your taste.** Under **Advanced settings → Your preferences**, mark visual types (portraits,
+  maps, stock, text cards…) and sources as *Favourite* or *Avoid*. Your 👍/👎 votes adjust future
+  rankings, and visuals you rejected are never picked again. All of this stays in your browser.
+
 ## Output layout
 
 ```
@@ -146,6 +183,11 @@ project files, reports, logs or the package.
 
 ## Known limitations
 
+- **Editorial judgement is rule-based.** Scenes, roles, periods and identity checks come from the text
+  and the sources' metadata. They follow consistent rules but can't match a human editor's taste
+  in every case; use 👍/👎, Search again and Choose to correct picks.
+- **Undated images can't be period-checked.** When a source gives no date and the title has no year,
+  the image is judged on its other metadata. Commons dates are sometimes upload or scan dates.
 - **Relevance is judged from metadata, not image content.** There is no CLIP or vision model,
   so a mislabelled file can still be chosen. Each row shows its source and score so you can
   replace it with one click.
@@ -180,6 +222,18 @@ npm run test:integration
 ```bash
 npm run test:e2e
 ```
+
+```bash
+NODE_USE_ENV_PROXY=1 EVAL_LABEL=new npm run eval
+```
+
+`npm run eval` runs four real scripts (the acceptance script plus Brooklyn Bridge, Thurgood Marshall
+and Apollo 11, in `tests/fixtures`) through the live pipeline and scores the result:
+- licensed media vs text cards vs gaps;
+- period violations, unverified portraits and unrelated people;
+- category variety and duplicates.
+
+Point `EVAL_ROOT` at another checkout to compare versions with the same yardsticks.
 
 - `npm test` runs offline unit tests: the parser (including the acceptance script), licences,
   ranking and ethics filters, duplicate detection, format sniffing, planning and reports.
