@@ -128,12 +128,20 @@ export function verifyPerson(c: Candidate, concept: VisualConcept, person: Entit
     const parts = n.split(/\s+/);
     return parts.length >= 2 ? `${parts[parts.length - 1]}, ${parts.slice(0, -1).join(' ')}` : '';
   });
-  const captionHit = fullNames.some((n) => mentionsAsEntity(caption, n, known)) || reversed.some((r) => r && caption.toLowerCase().includes(r.toLowerCase()));
+  // Strong names carry the person's own surname. An alias without it (a maiden name such as "Emily Warren"
+  // for Emily Warren Roebling) matches other people too, so it never identifies anyone on its own.
+  const canonical = normInitials(name);
+  const surname = canonical.split(/\s+/).slice(-1)[0].toLowerCase();
+  const strongNames = fullNames.filter((n) => n === canonical || n.toLowerCase().split(/\s+/).includes(surname));
+  const weakNames = fullNames.filter((n) => !strongNames.includes(n));
+  const captionHit = strongNames.some((n) => mentionsAsEntity(caption, n, known)) || reversed.some((r, i) => r && strongNames.includes(fullNames[i]) && caption.toLowerCase().includes(r.toLowerCase()));
+  const weakHit = !captionHit && weakNames.find((n) => mentionsAsEntity(caption, n, known));
   // Commons categories about the person, not about their works ("Washington Roebling" yes,
   // "Bridges by Washington Roebling" / "Washington Roebling Bridge" no).
-  const category = c.tags.find((t) => fullNames.some((n) => normalizeKey(t) === normalizeKey(n) || /^(?:in|at|with|during)\b|^\d{4}$/.test(normalizeKey(t).slice(normalizeKey(n).length + 1)) && normalizeKey(t).startsWith(`${normalizeKey(n)} `)));
+  const category = c.tags.find((t) => strongNames.some((n) => normalizeKey(t) === normalizeKey(n) || /^(?:in|at|with|during)\b|^\d{4}$/.test(normalizeKey(t).slice(normalizeKey(n).length + 1)) && normalizeKey(t).startsWith(`${normalizeKey(n)} `)));
   // A one-word name ("Columbia", "Moses") can't be verified from a caption: only the entity's own image counts.
   if (fullNames.every((n) => n.trim().split(/\s+/).length < 2)) return { reject: `${name} is a single name; only a verified Wikidata image can identify them` };
+  if (!captionHit && !category && weakHit) return { reject: `Caption names “${weakHit}”, which is not enough to identify ${name}` };
   if (!captionHit && !category) return { reject: `Identity not verified: caption does not name ${name} in full` };
   const { year } = candidateYear(c);
   if (year && person?.year && person.year > 1000 && year < person.year) return { reject: `Image from ${year} predates ${name} (born ${person.year})` };

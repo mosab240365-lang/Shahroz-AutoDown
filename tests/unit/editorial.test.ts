@@ -297,3 +297,13 @@ describe('second round of live-evaluation regressions', () => {
     expect(context.entities.some((e) => e.name === 'D.C')).toBe(false);
   });
 });
+
+describe('maiden names and aliases', () => {
+  it('never accepts a different person who shares a maiden-name alias', () => {
+    const emily: Entity = { key: 'emily warren roebling', name: 'Emily Warren Roebling', kind: 'person', mentions: 2, firstSegment: 0, segments: [], aliases: ['Emily Warren', 'Emily Roebling'], year: 1843, deathYear: 1903 };
+    const portrait = concept({ type: 'portrait', subject: 'Emily Warren Roebling', subjectKey: 'emily warren roebling', entities: ['emily warren roebling'] });
+    const known = new Set(['emily', 'warren', 'roebling']);
+    expect('reject' in verifyPerson(cand({ title: 'Portrait of NREL scientist Emily Warren', year: 2016 }), portrait, emily, known)).toBe(true);
+    expect('reject' in verifyPerson(cand({ title: 'Emily Roebling, c. 1896' }), portrait, emily, known)).toBe(false);
+  });
+});

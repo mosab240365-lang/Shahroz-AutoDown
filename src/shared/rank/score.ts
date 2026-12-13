@@ -100,10 +100,12 @@ export function scoreCandidate(c: Candidate, concept: VisualConcept, sc: ScoreCo
     factors.push(v.factor);
   } else if (c.pass !== 'direct') {
     // Required terms must be present in the metadata.
-    const stems = new Set(contentTerms(text));
+    // Contextual phrases must be in the title or caption: a category such as "Gangs" on an unrelated file is not enough.
+    const reqText = concept.type === 'contextual' ? `${c.title} ${c.description}` : text;
+    const stems = new Set(contentTerms(reqText));
     for (const t of concept.requiredTerms) {
       // Exact word, or the same word stem ("guides" for "guide").
-      if (!containsPhrase(text, t) && !(t.split(/\s+/).length === 1 && stems.has(stemTerm(t.toLowerCase())))) return reject(`Metadata does not mention “${t}”`);
+      if (!containsPhrase(reqText, t) && !(t.split(/\s+/).length === 1 && stems.has(stemTerm(t.toLowerCase())))) return reject(`Metadata does not mention “${t}”`);
     }
   }
   for (const check of [unusableCheck, locationCheck, unrelatedPersonCheck]) {
